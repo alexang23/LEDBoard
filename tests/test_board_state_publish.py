@@ -95,8 +95,8 @@ def test_board2_maps_global_port_no_to_board_local_port(ledbutton_cls):
 
 
 def test_returns_occurred_at_equal_to_published_value(ledbutton_cls):
-    # Button-press handlers timestamp their debounce record with the
-    # published occurred_at.
+    # Button-press handlers publish with occurred_at equal to the value
+    # _publish_board_state returned.
     device = make_device(ledbutton_cls, 1)
     occurred_at = device._publish_board_state(1, 10)
 

@@ -29,7 +29,7 @@ A board state message carrying `code_id` 6 (LEDBOARD_QUERY), published in answer
 _Avoid_: query reply used alone
 
 **Board state message**:
-An outbound MQTT message the board publishes to report its `code_id` status value (initial status, LED update, reset-button press, mode-button press, E84-button press, RFID-button press, or LED query response) together with the port's `led_states` LED state code and the LED-traffic type code (6 in AEI mode, 4 in GYRO-300 mode). Note: this outbound `code_id` is a completely separate namespace from the inbound LED command message's `cmd` (0/1/2) and from the equipment code ID carried by inbound equipment state messages. Formerly keyed `ledboard_state`.
+An outbound MQTT message the board publishes to report its `code_id` status value (initial status, LED update, reset-button press, mode-button press, E84-button press, RFID-button press, or LED query response) together with the port's `led_states` LED state code and the LED-traffic type code (6 in AEI mode, 4 in GYRO-300 mode). A button-press board state message is published exactly once per press, at press detection (before the release); holding the button never repeats it. Note: this outbound `code_id` is a completely separate namespace from the inbound LED command message's `cmd` (0/1/2) and from the equipment code ID carried by inbound equipment state messages. Formerly keyed `ledboard_state`.
 _Avoid_: status message, heartbeat
 
 **LED update**:
