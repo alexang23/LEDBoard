@@ -448,7 +448,7 @@ class LEDButton(threading.Thread):
 
     def _handle_led_command(self, payload, port_no_led=None):
         """Handle one AEI type-6 LED command message (GLOSSARY: LED command
-        message). The message's code_id selects the command:
+        message). The message's cmd selects the command:
 
         0 - LED query: publish board state message(s) carrying code_id
             LEDBOARD_QUERY (6). With a port: one message for that port.
@@ -462,12 +462,14 @@ class LEDButton(threading.Thread):
             board is validated first; any invalid entry rejects this
             board's whole subset (atomic application per board).
 
-        Messages with a missing or unknown code_id (including the former
-        no-code_id single-LED format) are logged and ignored.
+        Messages with a missing or unknown cmd (including the former
+        code_id field, renamed to cmd to keep it distinct from the
+        unrelated outbound board state and equipment code_id namespaces)
+        are logged and ignored.
         """
-        code_id = payload.get('code_id')
+        cmd = payload.get('cmd')
 
-        if code_id == 0: # LED query
+        if cmd == 0: # LED query
             if port_no_led is None:
                 # Query-all: this board answers for its own ports only.
                 first = 3 if self.board == 2 else 1
@@ -479,7 +481,7 @@ class LEDButton(threading.Thread):
                 self._publish_board_state(port_no, settings.LEDBOARD_QUERY)
             return
 
-        if code_id == 1: # set one LED
+        if cmd == 1: # set one LED
             if 'led_no' not in payload:
                 return
             if 'led_state' not in payload:
@@ -501,10 +503,10 @@ class LEDButton(threading.Thread):
                 self.set_led(led_name, port_no_led, self.led_state[led_state])
             return
 
-        if code_id == 2: # set whole ports
+        if cmd == 2: # set whole ports
             entries = payload.get('ports')
             if not isinstance(entries, list) or not entries:
-                self.logger.error(f"board {self.board}: led command : code_id=2 without ports list")
+                self.logger.error(f"board {self.board}: led command : cmd=2 without ports list")
                 return
             # Validate every entry belonging to this board before applying
             # anything: any invalid entry rejects this board's whole subset.
@@ -515,19 +517,19 @@ class LEDButton(threading.Thread):
                     port_no = entry['port_no']
                     led_states = entry['led_states']
                 except (TypeError, KeyError, IndexError):
-                    self.logger.error(f"board {self.board}: led command : code_id=2 malformed entry {entry!r}")
+                    self.logger.error(f"board {self.board}: led command : cmd=2 malformed entry {entry!r}")
                     return
                 if not isinstance(port_no, int) or not isinstance(led_states, str):
-                    self.logger.error(f"board {self.board}: led command : code_id=2 malformed entry {entry!r}")
+                    self.logger.error(f"board {self.board}: led command : cmd=2 malformed entry {entry!r}")
                     return
                 if port_no not in (first, first + 1) or port_no > settings.LOAD_PORT_NUMBER:
                     continue # another board's port (or out of range): not ours
                 if len(led_states) != 4 or any(d not in '0123456' for d in led_states):
-                    self.logger.error(f"board {self.board}: led command : code_id=2 invalid led_states {led_states!r} for port_no={port_no}")
+                    self.logger.error(f"board {self.board}: led command : cmd=2 invalid led_states {led_states!r} for port_no={port_no}")
                     return
                 validated.append((self._port_no_led(port_no), led_states))
             # Apply digit by digit, Switch/RFID/E84/Port order: 0-3 solid,
-            # 4-6 blink, matching code_id=1's per-LED semantics.
+            # 4-6 blink, matching cmd=1's per-LED semantics.
             for port_no_led, led_states in validated:
                 for led_no in range(1, 5):
                     led_state = int(led_states[led_no - 1])
@@ -538,7 +540,7 @@ class LEDButton(threading.Thread):
                         self.set_led(led_name, port_no_led, self.led_state[led_state])
             return
 
-        self.logger.info(f"board {self.board}: led command ignored : code_id={code_id!r}")
+        self.logger.info(f"board {self.board}: led command ignored : cmd={cmd!r}")
 
     def cmd(self, data):
         try:

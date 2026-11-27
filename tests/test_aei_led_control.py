@@ -1,12 +1,12 @@
 """Tests for DEVICE_TYPE=1 (AEI mode) MQTT LED control.
 
 In AEI mode the LED board is driven remotely by type-6 LED command messages:
-a JSON payload {"port_no": N, "type": 6, "code_id": C, ...} arrives on the
+a JSON payload {"port_no": N, "type": 6, "cmd": C, ...} arrives on the
 "IPC" topic, is dispatched by MQTTSvc.on_message to _handle_ipc_message
 which delegates type-6 payloads to _handle_aei_message, routed to
 LEDButton.on_notify, and finally translated by LEDButton.data_process /
 _handle_led_command into LED actions (set_led / start_blink) or query
-responses (board state messages via _publish_board_state). code_id selects
+responses (board state messages via _publish_board_state). cmd selects
 the command: 0 = query (led_states response with code_id LEDBOARD_QUERY=6),
 1 = set one LED (led_no + led_state), 2 = set whole ports (ports list of
 {port_no, led_states}).
@@ -18,22 +18,22 @@ The tests are fully mocked: no broker and no serial device are required.
   so tests can assert the exact LED frames produced.
 
 Coverage (per the agreed design):
-- LED command message format: type 6 + code_id selects the command
-  (0=query, 1=set one LED, 2=set whole ports); the former no-code_id
-  format is no longer accepted
-- code_id=1 full valid matrix: led_no 1..4 (Switch/RFID/E84/Port) x
+- LED command message format: type 6 + cmd selects the command
+  (0=query, 1=set one LED, 2=set whole ports); the former code_id field
+  is no longer accepted
+- cmd=1 full valid matrix: led_no 1..4 (Switch/RFID/E84/Port) x
   led_state 0..3 (None/Green/Blue/Red) x port_no 1..2 on board 1
-- code_id=1 flashed states (4..6) register a blink on the requested LED in
+- cmd=1 flashed states (4..6) register a blink on the requested LED in
   the requested color (Green/Blue/Red); blink ticks alternate the color
   frame with a None frame, and a solid command cancels the active blink
-- code_id=0 query: one board state message (code_id LEDBOARD_QUERY=6) for
+- cmd=0 query: one board state message (code_id LEDBOARD_QUERY=6) for
   a named port; one message per board-owned port for a query-all (no
   port_no, fanned out to every board by _route_to_device)
-- code_id=2 multi-port set: ports list of {port_no, led_states} with
+- cmd=2 multi-port set: ports list of {port_no, led_states} with
   led_states the 4-digit LED state code, applied atomically per board
   (any invalid entry rejects this board's whole subset); entries for the
   other board's ports are skipped
-- invalid input rejection in _handle_led_command; missing/unknown code_id
+- invalid input rejection in _handle_led_command; missing/unknown cmd
   is logged and ignored
 - inbound dispatch: retain skip, port_no > LOAD_PORT_NUMBER skip,
   non-type-6 skip; a type-6 payload on the "IPC" topic IS routed
@@ -96,8 +96,8 @@ BLINK_COLOR = {4: STATE_COLOR[1], 5: STATE_COLOR[2], 6: STATE_COLOR[3]}  # Green
 NONE_COLOR = STATE_COLOR[0]
 
 
-def led_control_payload(port_no=1, led_no=1, led_state=1, code_id=1):
-    return {'port_no': port_no, 'type': 6, 'code_id': code_id,
+def led_control_payload(port_no=1, led_no=1, led_state=1, cmd=1):
+    return {'port_no': port_no, 'type': 6, 'cmd': cmd,
             'led_no': led_no, 'led_state': led_state}
 
 
@@ -236,7 +236,7 @@ def test_type6_rejects_port_no_beyond_board_1(board):
 
 
 def test_type6_missing_led_no_is_rejected(board):
-    payload = {'port_no': 1, 'type': 6, 'code_id': 1, 'led_state': 1}
+    payload = {'port_no': 1, 'type': 6, 'cmd': 1, 'led_state': 1}
 
     result = board.data_process(payload)
 
@@ -245,7 +245,7 @@ def test_type6_missing_led_no_is_rejected(board):
 
 
 def test_type6_missing_led_state_is_rejected(board):
-    payload = {'port_no': 1, 'type': 6, 'code_id': 1, 'led_no': 1}
+    payload = {'port_no': 1, 'type': 6, 'cmd': 1, 'led_no': 1}
 
     result = board.data_process(payload)
 
@@ -261,7 +261,7 @@ def test_non_type6_payload_does_not_write_a_frame(board):
     assert board.device.writes == []
 
 
-# --- code_id=0: LED query ----------------------------------------------------
+# --- cmd=0: LED query ----------------------------------------------------
 
 @pytest.fixture()
 def publishing_board(board, monkeypatch):
@@ -274,7 +274,7 @@ def publishing_board(board, monkeypatch):
 
 def test_query_single_port_publishes_one_board_state_message(publishing_board):
     result = publishing_board.data_process(
-        {'port_no': 2, 'type': 6, 'code_id': 0})
+        {'port_no': 2, 'type': 6, 'cmd': 0})
 
     assert result is True
     published = [c.args[0] for c in publishing_board.mqtt_svc.publish.call_args_list]
@@ -289,7 +289,7 @@ def test_query_single_port_publishes_one_board_state_message(publishing_board):
 def test_query_single_port_reports_commanded_led_states(publishing_board):
     publishing_board.data_process(led_control_payload(port_no=1, led_no=3, led_state=5))
 
-    publishing_board.data_process({'port_no': 1, 'type': 6, 'code_id': 0})
+    publishing_board.data_process({'port_no': 1, 'type': 6, 'cmd': 0})
 
     published = [c.args[0] for c in publishing_board.mqtt_svc.publish.call_args_list]
     assert published[-1]['port_no'] == 1
@@ -300,7 +300,7 @@ def test_query_single_port_reports_commanded_led_states(publishing_board):
 def test_query_all_ports_publishes_one_message_per_board_port(publishing_board):
     # Query-all (no port_no) is fanned out to every board; board 1 answers
     # for its own ports 1-2 only, one message per port.
-    result = publishing_board.data_process({'type': 6, 'code_id': 0})
+    result = publishing_board.data_process({'type': 6, 'cmd': 0})
 
     assert result is True
     published = [c.args[0] for c in publishing_board.mqtt_svc.publish.call_args_list]
@@ -314,16 +314,16 @@ def test_query_all_ports_publishes_one_message_per_board_port(publishing_board):
 def test_query_all_skips_ports_beyond_load_port_number(publishing_board, monkeypatch):
     monkeypatch.setattr(settings, 'LOAD_PORT_NUMBER', 1)
 
-    publishing_board.data_process({'type': 6, 'code_id': 0})
+    publishing_board.data_process({'type': 6, 'cmd': 0})
 
     published = [c.args[0] for c in publishing_board.mqtt_svc.publish.call_args_list]
     assert [m['port_no'] for m in published] == [1]
 
 
-# --- code_id=2: set whole ports -----------------------------------------------
+# --- cmd=2: set whole ports -----------------------------------------------
 
-def test_code_id2_sets_multiple_ports_from_led_states_codes(board):
-    result = board.data_process({'type': 6, 'code_id': 2, 'ports': [
+def test_cmd2_sets_multiple_ports_from_led_states_codes(board):
+    result = board.data_process({'type': 6, 'cmd': 2, 'ports': [
         {'port_no': 1, 'led_states': '1204'},
         {'port_no': 2, 'led_states': '0350'},
     ]})
@@ -349,9 +349,9 @@ def test_code_id2_sets_multiple_ports_from_led_states_codes(board):
     assert board.get_port_states(2) == '0350'
 
 
-def test_code_id2_skips_ports_belonging_to_the_other_board(board):
+def test_cmd2_skips_ports_belonging_to_the_other_board(board):
     # Board 1 only serves ports 1-2; a port 3-4 entry is not this board's.
-    result = board.data_process({'type': 6, 'code_id': 2, 'ports': [
+    result = board.data_process({'type': 6, 'cmd': 2, 'ports': [
         {'port_no': 3, 'led_states': '1111'},
     ]})
 
@@ -360,9 +360,9 @@ def test_code_id2_skips_ports_belonging_to_the_other_board(board):
     assert board._blink == {}
 
 
-def test_code_id2_invalid_led_states_rejects_the_whole_message(board):
+def test_cmd2_invalid_led_states_rejects_the_whole_message(board):
     # Atomic application: one invalid entry means nothing is applied.
-    result = board.data_process({'type': 6, 'code_id': 2, 'ports': [
+    result = board.data_process({'type': 6, 'cmd': 2, 'ports': [
         {'port_no': 1, 'led_states': '1111'},
         {'port_no': 2, 'led_states': '9999'},  # digit 9 is not a LED state
     ]})
@@ -372,7 +372,7 @@ def test_code_id2_invalid_led_states_rejects_the_whole_message(board):
     assert board._blink == {}
 
 
-def test_code_id2_malformed_entries_are_rejected(board):
+def test_cmd2_malformed_entries_are_rejected(board):
     for bad_ports in (
         [{'port_no': 1}],                        # missing led_states
         [{'led_states': '1111'}],                # missing port_no
@@ -380,33 +380,33 @@ def test_code_id2_malformed_entries_are_rejected(board):
         [{'port_no': 1, 'led_states': 1111}],    # non-string led_states
         [{'port_no': 1, 'led_states': '111'}],   # too short
     ):
-        result = board.data_process({'type': 6, 'code_id': 2, 'ports': bad_ports})
+        result = board.data_process({'type': 6, 'cmd': 2, 'ports': bad_ports})
 
         assert result is True
         assert board.device.writes == []
 
 
-def test_code_id2_without_ports_list_is_rejected(board):
-    for payload in ({'type': 6, 'code_id': 2},
-                    {'type': 6, 'code_id': 2, 'ports': '1111'},
-                    {'type': 6, 'code_id': 2, 'ports': []}):
+def test_cmd2_without_ports_list_is_rejected(board):
+    for payload in ({'type': 6, 'cmd': 2},
+                    {'type': 6, 'cmd': 2, 'ports': '1111'},
+                    {'type': 6, 'cmd': 2, 'ports': []}):
         result = board.data_process(payload)
 
         assert result is True
         assert board.device.writes == []
 
 
-# --- code_id: missing or unknown ----------------------------------------------
+# --- cmd: missing or unknown ----------------------------------------------
 
-@pytest.mark.parametrize('code_id', [None, 3, 99])
-def test_type6_missing_or_unknown_code_id_is_ignored(board, code_id):
+@pytest.mark.parametrize('cmd', [None, 3, 99])
+def test_type6_missing_or_unknown_cmd_is_ignored(board, cmd):
     payload = {'port_no': 1, 'type': 6, 'led_no': 1, 'led_state': 1}
-    if code_id is not None:
-        payload['code_id'] = code_id
+    if cmd is not None:
+        payload['cmd'] = cmd
 
     result = board.data_process(payload)
 
-    # The former no-code_id format is no longer accepted; unknown code_id
+    # The former code_id field is no longer accepted; unknown cmd
     # values are logged and ignored.
     assert result is True
     assert board.device.writes == []
@@ -425,10 +425,10 @@ def test_aei_topic_type6_message_is_routed_to_device(svc, board):
 
 
 def test_aei_topic_type6_without_port_no_is_fanned_out(svc, board):
-    # A query-all (code_id=0) or multi-port set (code_id=2) carries no
+    # A query-all (cmd=0) or multi-port set (cmd=2) carries no
     # top-level port_no; _route_to_device fans it out to every enabled
     # board. Board 2 is disabled here, so only board 1 receives it.
-    payload = {'type': 6, 'code_id': 0}
+    payload = {'type': 6, 'cmd': 0}
     msg = FakeMsg('IPC', json.dumps(payload).encode())
 
     asyncio.run(svc.on_message(msg))
