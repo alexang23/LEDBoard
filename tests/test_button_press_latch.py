@@ -13,6 +13,7 @@ separately.
 """
 
 import threading
+import time
 
 from config import settings
 from device_io import LEDButton
@@ -48,6 +49,9 @@ def make_device(board=1):
     device.device = WriteSpy()
     device.idx = {1: 1, 2: 5, 3: 9, 4: 13, 5: 17, 6: 21, 7: 25, 8: 29}
     device.btn_latch = {i: False for i in range(1, 9)}
+    # btntime aged past LEDBOARD_BUTTON_TIME so a press publishes by default;
+    # the interval test below manipulates it explicitly.
+    device.btntime = {i: time.time() - settings.LEDBOARD_BUTTON_TIME - 1 for i in range(1, 9)}
     device.status = [48] * 34
     # Attributes _publish_board_state / get_port_states touch.
     device.led_idx = {1: 'Switch', 2: 'RFID', 3: 'E84', 4: 'Port'}
@@ -124,12 +128,57 @@ def test_release_then_repress_publishes_again():
     device._process_button(released, 1, 1, settings.LEDBOARD_RESET)
     sync_status(device, released)
 
+    # Age past the interval so the re-press is not swallowed by the
+    # LEDBOARD_BUTTON_TIME guard (see test_repress_within_interval_is_suppressed_then_published).
+    device.btntime[1] -= settings.LEDBOARD_BUTTON_TIME + 1
+
     second = frame_with_button(49, device.idx[1])
     device._process_button(second, 1, 1, settings.LEDBOARD_RESET)
     sync_status(device, second)
 
     assert len(device.mqtt_svc.payloads) == 2
     assert all(d['code_id'] == settings.LEDBOARD_RESET for d in device.mqtt_svc.payloads)
+
+
+def test_repress_within_interval_is_suppressed_then_published():
+    # At most one publish per button per LEDBOARD_BUTTON_TIME: the second
+    # press right after the first is acked but publishes nothing, and once
+    # the interval has elapsed the next press publishes again.
+    device = make_device()
+    first = frame_with_button(49, device.idx[1])
+    device._process_button(first, 1, 1, settings.LEDBOARD_RESET)
+    sync_status(device, first)
+
+    released = frame_with_button(48, device.idx[1])
+    device._process_button(released, 1, 1, settings.LEDBOARD_RESET)
+    sync_status(device, released)
+
+    # Re-press immediately: inside the interval, suppressed but still acked.
+    early = frame_with_button(49, device.idx[1])
+    device._process_button(early, 1, 1, settings.LEDBOARD_RESET)
+    sync_status(device, early)
+    assert len(device.mqtt_svc.payloads) == 1
+    assert device.device.writes[-1] == ['B', device.idx[1]]
+    assert device.btn_latch[1] is False
+
+    # Interval elapsed: the next press publishes.
+    device.btntime[1] -= settings.LEDBOARD_BUTTON_TIME + 1
+    device._process_button(frame_with_button(48, device.idx[1]), 1, 1, settings.LEDBOARD_RESET)
+    sync_status(device, frame_with_button(48, device.idx[1]))
+    device._process_button(frame_with_button(49, device.idx[1]), 1, 1, settings.LEDBOARD_RESET)
+
+    assert len(device.mqtt_svc.payloads) == 2
+    assert device.mqtt_svc.payloads[1]['code_id'] == settings.LEDBOARD_RESET
+
+
+def test_interval_guard_is_per_button():
+    # Pressing button 2 right after button 1 is unaffected: btntime is per
+    # button, not global.
+    device = make_device()
+    device._process_button(frame_with_button(49, device.idx[1]), 1, 1, settings.LEDBOARD_RESET)
+    device._process_button(frame_with_button(49, device.idx[2]), 2, 2, settings.LEDBOARD_RESET)
+
+    assert len(device.mqtt_svc.payloads) == 2
 
 
 def test_board2_buttons_map_to_global_ports():

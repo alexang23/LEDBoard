@@ -368,6 +368,11 @@ class LEDButton(threading.Thread):
         # while the operator keeps holding the button, so this latch is what
         # keeps a long press from publishing repeated board state messages.
         self.btn_latch = {1: False, 2: False, 3: False, 4: False, 5: False, 6: False, 7: False, 8: False}
+        # Per-button publish interval guard: a button's board state message is
+        # published at most once per LEDBOARD_BUTTON_TIME seconds, so even a
+        # burst of rapid presses cannot flood the server. Updated only when a
+        # message is actually published.
+        self.btntime = {1: time.time(), 2: time.time(), 3: time.time(), 4: time.time(), 5: time.time(), 6: time.time(), 7: time.time(), 8: time.time()}
         self.func = {'Port1':2, 'Port2':6, 'E841':18, 'E842':22, 'RFID1':26, 'RFID2':30, 'Switch1':10, 'Switch2':14}
         self.color = {'Red':[49, 48, 48], 'Green':[48, 49, 48], 'Blue':[48, 48, 49], 'None':[48, 48, 48]}
         # Color name -> LED-state digit for solid (non-blinker) commands.
@@ -858,16 +863,18 @@ class LEDButton(threading.Thread):
         never reports the release itself. Our 'B' ack clears the board's
         latch, and while the operator keeps holding the button the board
         raises the bit back to 1 on its own. So every report of 1 is acked,
-        but the board state message (code_id) is published exactly once per
-        press, latched until the board's own frame reports the bit back at 0
-        (which happens only after the ack cleared the latch and the button
-        is physically released).
+        but the board state message (code_id) is published at most once per
+        press (latched until the board's own frame reports the bit back at 0,
+        which happens only after the ack cleared the latch and the button is
+        physically released) and at most once per LEDBOARD_BUTTON_TIME
+        seconds (btntime guard).
         """
         idx = self.idx[btn_no]
         if res[idx] == 49:
             self.device.write(['B', idx])
-            if not self.btn_latch[btn_no] and self.status[idx] == 48:
-                self._publish_board_state(port_no, code_id)
+            if not self.btn_latch[btn_no] and self.status[idx] == 48 \
+                    and time.time() - self.btntime[btn_no] > settings.LEDBOARD_BUTTON_TIME:
+                self.btntime[btn_no] = self._publish_board_state(port_no, code_id)
                 self.btn_latch[btn_no] = True
         elif self.btn_latch[btn_no]:
             self.btn_latch[btn_no] = False
