@@ -362,8 +362,16 @@ class MQTTSvc(Thread):
             self.connect = False
             return False
 
+    def _log_inbound(self, message):
+        # Inbound traffic record. mqtt.log is a LoggerFile (fixed DEBUG level,
+        # independent of settings.LOG_LEVEL), so the record always lands in the
+        # file; console echo is gated by settings.MQTT_DEBUG_ENABLE only.
+        self.logger_mqtt.info(message)
+        if settings.MQTT_DEBUG_ENABLE:
+            print(message)
+
     async def _handle_process_message(self, topic, qos, raw_payload, retain):
-        self.logger.info(f"mqtt : on_message topic={topic}, qos={qos}, retain={retain}, data={raw_payload}")
+        self._log_inbound(f"mqtt : on_message topic={topic}, qos={qos}, retain={retain}, data={raw_payload}")
         if retain:
             return
 
@@ -393,7 +401,7 @@ class MQTTSvc(Thread):
         target.on_notify(data)
 
     async def _handle_response_message(self, topic, qos, raw_payload):
-        self.logger.info(f"mqtt : on_message topic={topic}, qos={qos}, data={raw_payload}")
+        self._log_inbound(f"mqtt : on_message topic={topic}, qos={qos}, data={raw_payload}")
         payload = json.loads(raw_payload)
         if 'port_no' in payload and payload['port_no'] > settings.LOAD_PORT_NUMBER:
             self.logger.info(f"######## exclude ######## (port_no={payload['port_no']} > LOAD_PORT_NUMBER={settings.LOAD_PORT_NUMBER})")
@@ -401,7 +409,7 @@ class MQTTSvc(Thread):
         self._route_to_device(payload)
 
     async def _handle_ipc_message(self, topic, qos, raw_payload, retain):
-        self.logger.info(f"mqtt : on_message topic={topic}, qos={qos}, retain={retain}, data={raw_payload}")
+        self._log_inbound(f"mqtt : on_message topic={topic}, qos={qos}, retain={retain}, data={raw_payload}")
         if retain:
             return
         payload = json.loads(raw_payload)
@@ -480,7 +488,7 @@ class MQTTSvc(Thread):
             return
 
         payload = json.loads(raw_payload)
-        self.logger.info(
+        self._log_inbound(
             f"corr_id={correlation.CorrelationData}, reply_to={correlation.ResponseTopic}, payload={payload}"
         )
 
