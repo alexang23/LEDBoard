@@ -371,7 +371,7 @@ class MQTTSvc(Thread):
             print(message)
 
     async def _handle_process_message(self, topic, qos, raw_payload, retain):
-        self._log_inbound(f"mqtt : on_message topic={topic}, qos={qos}, retain={retain}, data={raw_payload}")
+        self._log_inbound(f"on_message : topic={topic}, retain={1 if retain else 0}, payload={raw_payload}")
         if retain:
             return
 
@@ -401,7 +401,7 @@ class MQTTSvc(Thread):
         target.on_notify(data)
 
     async def _handle_response_message(self, topic, qos, raw_payload):
-        self._log_inbound(f"mqtt : on_message topic={topic}, qos={qos}, data={raw_payload}")
+        self._log_inbound(f"on_message : topic={topic}, payload={raw_payload}")
         payload = json.loads(raw_payload)
         if 'port_no' in payload and payload['port_no'] > settings.LOAD_PORT_NUMBER:
             self.logger.info(f"######## exclude ######## (port_no={payload['port_no']} > LOAD_PORT_NUMBER={settings.LOAD_PORT_NUMBER})")
@@ -409,7 +409,7 @@ class MQTTSvc(Thread):
         self._route_to_device(payload)
 
     async def _handle_ipc_message(self, topic, qos, raw_payload, retain):
-        self._log_inbound(f"mqtt : on_message topic={topic}, qos={qos}, retain={retain}, data={raw_payload}")
+        self._log_inbound(f"on_message : topic={topic}, payload={raw_payload}")
         if retain:
             return
         payload = json.loads(raw_payload)
