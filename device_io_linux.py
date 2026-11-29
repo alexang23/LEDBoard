@@ -242,19 +242,23 @@ class SerialPortHandler:
                     if (head == start and byte == end) or (head == start2 and byte == end2):
                         buffer.extend(end)
 
+                        # Snapshot the board's own frame BEFORE any pending command is
+                        # merged in. The merged frame is written to the board, but the
+                        # RAW frame is queued as the reported state: run() must see the
+                        # board's own button bits (the board re-asserts a held button
+                        # at 1 after our 'B' ack clears its latch, and reports 0 only
+                        # once the button is physically released), so echoing the merged
+                        # frame would hide the release and break press/release tracking.
+                        raw_frame = bytes(buffer)
+
                         # --- START: New logic to prioritize outgoing queue ---
                         # Check if there's data in the outgoing_queue and attempt to send one item
                         # before queueing the just-received incoming message.
                         #
-                        # DELIBERATE optimistic local echo: pending commands are merged into the
-                        # just-received frame, the merged frame is written to the board, and that
-                        # SAME merged frame (not the raw received one) is queued below as the
-                        # reported state. LEDButton.run() consumes incoming_queue for
-                        # button-press edge detection (res[idx]==49 and status[idx]==48) and
-                        # prev-state tracking, so queueing the raw frame instead would
-                        # re-report a press the 'B' ack below already cleared (duplicate press
-                        # event) and show stale LED colors until the board's next physical echo.
-                        # If outgoing_queue is empty here, buffer is passed through unmutated.
+                        # Pending commands are merged into the just-received frame and the
+                        # merged frame is written to the board, so commands reach the board
+                        # with minimum latency. If outgoing_queue is empty here, buffer is
+                        # passed through unmutated.
                         if not self.outgoing_queue.empty():
                             data = None 
                             try:
@@ -287,9 +291,8 @@ class SerialPortHandler:
 
                         try:
                             send_income = True
-                            # If a command above was merged into buffer, this queue entry is the
-                            # commanded state (optimistic local echo), not the board's own report.
-                            income = bytes(buffer)
+                            # Queue the board's own (raw) frame, not the merged one written above.
+                            income = raw_frame
                             self.last_update = time.time()
                             if prev_income == income:
                                 income_count += 1
@@ -361,7 +364,19 @@ class LEDButton(threading.Thread):
         self.name = name
         self.status = list(initialize)
         self.idx = {1:1, 2:5, 3:9, 4:13, 5:17, 6:21, 7:25, 8:29}
-        self.btntime = {1:time.time(), 2:time.time(), 3:time.time(), 4:time.time(), 5:time.time(), 6:time.time(), 7:time.time(), 8:time.time()}
+        # Per-button press latch: set when a press is first reported (and its
+        # board state message published), cleared only when the board's own
+        # frame reports the button bit back at 0. The board holds the bit at 1
+        # from press until our 'B' ack clears its latch, and re-asserts 1
+        # while the operator keeps holding the button, so this latch is what
+        # keeps a long press from publishing repeated board state messages.
+        self.btn_latch = {1: False, 2: False, 3: False, 4: False, 5: False, 6: False, 7: False, 8: False}
+        # Per-button publish interval guard: a button's board state message is
+        # published at most once per LEDBOARD_BUTTON_TIME seconds, so even a
+        # burst of rapid presses cannot flood the server. Updated on every
+        # button bit 0 -> 1 edge (press), published or not, so the interval is
+        # measured from the latest press.
+        self.btntime = {1: time.time(), 2: time.time(), 3: time.time(), 4: time.time(), 5: time.time(), 6: time.time(), 7: time.time(), 8: time.time()}
         self.func = {'Port1':2, 'Port2':6, 'E841':18, 'E842':22, 'RFID1':26, 'RFID2':30, 'Switch1':10, 'Switch2':14}
         self.color = {'Red':[49, 48, 48], 'Green':[48, 49, 48], 'Blue':[48, 48, 49], 'None':[48, 48, 48]}
         # Color name -> LED-state digit for solid (non-blinker) commands.
@@ -845,6 +860,35 @@ class LEDButton(threading.Thread):
             except Exception as err:
                 self.logger.error(f"board {self.board}: serial stop error : {err}")
 
+    def _process_button(self, res, btn_no, port_no, code_id):
+        """Handle one button bit from the board's raw frame.
+
+        The board sets the button bit to 1 on a press and keeps it at 1; it
+        never reports the release itself. Our 'B' ack clears the board's
+        latch, and while the operator keeps holding the button the board
+        raises the bit back to 1 on its own. So every report of 1 is acked,
+        but the board state message (code_id) is published at most once per
+        press (latched until the board's own frame reports the bit back at 0,
+        which happens only after the ack cleared the latch and the button is
+        physically released) and at most once per LEDBOARD_BUTTON_TIME
+        seconds, counted from the button's latest 0 -> 1 edge: btntime is
+        updated on every press edge, published or not.
+        """
+        idx = self.idx[btn_no]
+        if res[idx] == 49:
+            self.device.write(['B', idx])
+            if self.status[idx] == 48:
+                # 0 -> 1 edge: a fresh press. Record it whether or not it
+                # publishes, so the interval is measured from the latest press.
+                now = time.time()
+                last = self.btntime[btn_no]
+                self.btntime[btn_no] = now
+                if not self.btn_latch[btn_no] and now - last > settings.LEDBOARD_BUTTON_TIME:
+                    self._publish_board_state(port_no, code_id)
+                    self.btn_latch[btn_no] = True
+        elif self.btn_latch[btn_no]:
+            self.btn_latch[btn_no] = False
+
     def run(self):
 
         try:
@@ -943,6 +987,9 @@ class LEDButton(threading.Thread):
                     # initial-status messages above already report both
                     # ports as all-off.
                     self._clear_led_updates()
+                    # The reset frame reports every button bit as 0: no press
+                    # is pending, so no button may stay latched.
+                    self.btn_latch = dict.fromkeys(self.btn_latch, False)
 
                     if res[1] == 48 and res[5] == 48 and res[9] == 48 and res[13] == 48 and \
                         res[17] == 48 and res[21] == 48 and res[25] == 48 and res[29] == 48 :
@@ -950,77 +997,15 @@ class LEDButton(threading.Thread):
                         time.sleep(1)
                         continue
 
-                if res[self.idx[1]] == 49 and self.status[self.idx[1]] == 48:
-                    if time.time() - self.btntime[1] > settings.LEDBOARD_BUTTON_TIME:
-                        port_no = 3 if self.board == 2 else 1
-                        self.btntime[1] = self._publish_board_state(port_no, settings.LEDBOARD_RESET)
-                    
-                    res[self.idx[1]] = 48
-                    button = ['B', self.idx[1]]
-                    self.device.write(button)
-
-                if res[self.idx[2]] == 49 and self.status[self.idx[2]] == 48:
-                    if time.time() - self.btntime[2] > settings.LEDBOARD_BUTTON_TIME:
-                        port_no = 3 if self.board == 2 else 1
-                        self.btntime[2] = self._publish_board_state(port_no + 1, settings.LEDBOARD_RESET)
-                    
-                    res[self.idx[2]] = 48
-                    button = ['B', self.idx[2]]
-                    self.device.write(button)
-
-                if res[self.idx[3]] == 49 and self.status[self.idx[3]] == 48:
-                    if time.time() - self.btntime[3] > settings.LEDBOARD_BUTTON_TIME:
-                        port_no = 3 if self.board == 2 else 1
-                        self.btntime[3] = self._publish_board_state(port_no, settings.LEDBOARD_MODE)
-                    
-                    res[self.idx[3]] = 48
-                    button = ['B', self.idx[3]]
-                    self.device.write(button)
-
-                if res[self.idx[4]] == 49 and self.status[self.idx[4]] == 48:
-                    if time.time() - self.btntime[4] > settings.LEDBOARD_BUTTON_TIME:
-                        port_no = 3 if self.board == 2 else 1
-                        self.btntime[4] = self._publish_board_state(port_no + 1, settings.LEDBOARD_MODE)
-                        
-                    res[self.idx[4]] = 48
-                    button = ['B', self.idx[4]]
-                    self.device.write(button)
-
-                if res[self.idx[5]] == 49 and self.status[self.idx[5]] == 48:
-                    if time.time() - self.btntime[5] > settings.LEDBOARD_BUTTON_TIME:
-                        port_no = 3 if self.board == 2 else 1
-                        self.btntime[5] = self._publish_board_state(port_no, settings.LEDBOARD_E84)
-
-                    res[self.idx[5]] = 48
-                    button = ['B', self.idx[5]]
-                    self.device.write(button)
-
-                if res[self.idx[6]] == 49 and self.status[self.idx[6]] == 48:
-                    if time.time() - self.btntime[6] > settings.LEDBOARD_BUTTON_TIME:
-                        port_no = 3 if self.board == 2 else 1
-                        self.btntime[6] = self._publish_board_state(port_no + 1, settings.LEDBOARD_E84)
-
-                    res[self.idx[6]] = 48
-                    button = ['B', self.idx[6]]
-                    self.device.write(button)
-
-                if res[self.idx[7]] == 49 and self.status[self.idx[7]] == 48:
-                    if time.time() - self.btntime[7] > settings.LEDBOARD_BUTTON_TIME:
-                        port_no = 3 if self.board == 2 else 1
-                        self.btntime[7] = self._publish_board_state(port_no, settings.LEDBOARD_RFID)
-
-                    res[self.idx[7]] = 48
-                    button = ['B', self.idx[7]]
-                    self.device.write(button)
-
-                if res[self.idx[8]] == 49 and self.status[self.idx[8]] == 48:
-                    if time.time() - self.btntime[8] > settings.LEDBOARD_BUTTON_TIME:
-                        port_no = 3 if self.board == 2 else 1
-                        self.btntime[8] = self._publish_board_state(port_no + 1, settings.LEDBOARD_RFID)
-
-                    res[self.idx[8]] = 48
-                    button = ['B', self.idx[8]]
-                    self.device.write(button)
+                port_no = 3 if self.board == 2 else 1
+                self._process_button(res, 1, port_no, settings.LEDBOARD_RESET)
+                self._process_button(res, 2, port_no + 1, settings.LEDBOARD_RESET)
+                self._process_button(res, 3, port_no, settings.LEDBOARD_MODE)
+                self._process_button(res, 4, port_no + 1, settings.LEDBOARD_MODE)
+                self._process_button(res, 5, port_no, settings.LEDBOARD_E84)
+                self._process_button(res, 6, port_no + 1, settings.LEDBOARD_E84)
+                self._process_button(res, 7, port_no, settings.LEDBOARD_RFID)
+                self._process_button(res, 8, port_no + 1, settings.LEDBOARD_RFID)
 
                 self.status = res[:]
 
