@@ -221,7 +221,7 @@ class SerialPortHandler:
             gyro_watchdog.touch(f"SerialPortHandler-board{self.board}", max_gap=10)
             try:
                 dtime = time.time() - self.last_update
-                if dtime > 10:
+                if dtime > settings.LEDBOARD_RECONNECT_BACKOFF:
                     self.reconnect = True
 
                 byte = self.ser.read(1)
@@ -1012,7 +1012,7 @@ class LEDButton(threading.Thread):
             except Exception as err:
                 self.logger.error(f"board {self.board}: error={str(err)}")
                 self.send_event(True, 128, 1, 'could not open port', self.board)
-                time.sleep(1)
+                time.sleep(settings.LEDBOARD_RECONNECT_DELAY)
 
         gyro_watchdog.unregister(f"LEDButton-board{self.board}")
 

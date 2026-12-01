@@ -51,6 +51,8 @@ class Settings(BaseSettings):
 	LEDBOARD_RFID:int = 4
 	LEDBOARD_LED:int = 5
 	LEDBOARD_QUERY:int = 6
+	LEDBOARD_RECONNECT_DELAY:int = 3 # sleep after a failed port open (run-loop except handler)
+	LEDBOARD_RECONNECT_BACKOFF:int = 3 # no-data stale threshold (seconds) that sets the reconnect flag
 
 	LEDBOARD2_ENABLE:bool = False
 	LEDBOARD2_COM:int = 10
