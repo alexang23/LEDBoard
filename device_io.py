@@ -901,8 +901,9 @@ class LEDButton(threading.Thread):
         blink_thread.start()
 
         while not self.stop:
-            # max_gap covers the None-device recovery path (sleep 5 + sleep 10)
-            # and the reconnect branch (stop + sleep 5 + construct + sleep 2 + sleep 3).
+            # max_gap covers the None-device recovery path (sleep 5 + construct
+            # sleep 2), the reconnect branch (stop + construct + sleep 2) and
+            # the failure backoff (sleep 1) when the port is missing.
             gyro_watchdog.touch(f"LEDButton-board{self.board}", max_gap=30)
             try:
                 if not self.device:
@@ -931,10 +932,8 @@ class LEDButton(threading.Thread):
                     self.send_event(True, 128, 2, 'reconnect device', self.board)
                     self.logger.warning(f"board {self.board} reconnect device")
                     self.device.stop()
-                    time.sleep(5)
                     self.device = SerialPortHandler(port=self.devPath, board=self.board, controller=self, logger=self.logger, logger_led=self.logger_led)
                     self.device.start()
-                    time.sleep(3)
                     self.initial_status()
                     continue
 
@@ -1013,7 +1012,7 @@ class LEDButton(threading.Thread):
             except Exception as err:
                 self.logger.error(f"board {self.board}: error={str(err)}")
                 self.send_event(True, 128, 1, 'could not open port', self.board)
-                time.sleep(10)
+                time.sleep(1)
 
         gyro_watchdog.unregister(f"LEDButton-board{self.board}")
 
