@@ -7,9 +7,8 @@ LEDButton._process_button must therefore publish the port's board state
 message (code_id) exactly once per press - at press detection, before the
 release - and re-arm only when the board's own frame reports the bit at 0.
 
-These tests target device_io.LEDButton only: the device_io_linux deployment
-copy still carries the old repeat-while-held behavior and is updated
-separately.
+These tests target device_io.LEDButton, the single platform-aware module
+since the former device_io_linux deployment copy was merged into it.
 """
 
 import threading

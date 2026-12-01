@@ -105,8 +105,9 @@ def led_control_payload(port_no=1, led_no=1, led_state=1, cmd=1):
 
 @pytest.fixture()
 def board(monkeypatch, tmp_path, ledbutton_cls):
-    # Real LEDButton for board 1 (ledbutton_cls fixture: both device_io and
-    # its Linux copy device_io_linux); log files go to tmp_path so the test
+    # Real LEDButton for board 1 (ledbutton_cls fixture: device_io, the
+    # single platform-aware module since device_io_linux was merged in);
+    # log files go to tmp_path so the test
     # run stays hermetic. The serial device starts as None (as in production)
     # and is swapped for FakeSerial by each test.
     monkeypatch.chdir(tmp_path)

@@ -1,4 +1,8 @@
 # 20210714
+# Single device I/O module for all platforms (AEI mode, DEVICE_TYPE=1).
+# Only the default serial port string is platform-dependent; the protocol,
+# watchdog, and threading logic are shared.
+import sys
 import time
 import serial
 import struct
@@ -12,6 +16,10 @@ import queue
 import re
 
 e84Path = '/dev/ttyUSB0'
+
+# Default serial port for the standalone (__main__) test harness; production
+# code always passes the port explicitly (see Controller._dev_path).
+DEFAULT_PORT = 'COM14' if sys.platform == 'win32' else '/dev/ttyUSB0'
 
 READER_JOIN_TIMEOUT = 2.0  # seconds; bounded so a wedged reader can't hang stop()
 
@@ -147,7 +155,7 @@ def led2text(data_orig: bytes, encoding: str = 'utf-8', logger=None) -> str:
     return final_description
 
 class SerialPortHandler:
-    def __init__(self, port='COM14', board=1, controller=None, baudrate=9600, timeout=0.5, max_queue_size=500, logger=None, logger_led=None):
+    def __init__(self, port=DEFAULT_PORT, board=1, controller=None, baudrate=9600, timeout=0.5, max_queue_size=500, logger=None, logger_led=None):
         self.port = port
         self.board = board
         self.controller = controller
@@ -1018,7 +1026,7 @@ class LEDButton(threading.Thread):
 
 
 if __name__ == "__main__":
-    device = LEDButton('COM14')
+    device = LEDButton(DEFAULT_PORT)
     device.daemon = True
     device.start()
 

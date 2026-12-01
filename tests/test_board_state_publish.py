@@ -6,8 +6,8 @@ adds the port's 4-digit LED state code (see LEDButton.get_port_states)
 and the LED-traffic type code (6 in AEI mode, 4 in GYRO-300 mode)
 alongside code_id. These tests use a stub mqtt_svc and an
 LEDButton with no serial hardware attached. The ledbutton_cls fixture
-(conftest.py) runs every test against both device_io.LEDButton and its
-Linux deployment copy device_io_linux.LEDButton.
+(conftest.py) provides device_io.LEDButton, the single platform-aware
+module since the former device_io_linux deployment copy was merged in.
 """
 
 import threading

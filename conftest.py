@@ -4,15 +4,11 @@
 
 import pytest
 
-import device_io
-import device_io_linux
+from device_io import LEDButton
 
 
-@pytest.fixture(params=[device_io, device_io_linux], ids=["device_io", "device_io_linux"])
-def ledbutton_cls(request):
-    """The LEDButton class from both the Windows module (device_io) and the
-    Linux deployment copy (device_io_linux), so every test using this fixture
-    runs its behavior assertions against both modules and the copy cannot
-    silently drift."""
-    return request.param.LEDButton
-
+@pytest.fixture
+def ledbutton_cls():
+    """The LEDButton class under test (device_io, the single platform-aware
+    module since the former device_io_linux deployment copy was merged in)."""
+    return LEDButton
