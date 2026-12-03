@@ -395,7 +395,7 @@ class LEDButton(threading.Thread):
         self._blink_lock = threading.Lock()
         # Last commanded LED state per (led_name, port_no_led), recorded by
         # set_led (solid commands) and start_blink (flashed digits 4-6) so
-        # every command path (AEI type-6 and the RFID/E84 business logic)
+        # every command path (AEI LED commands and the RFID/E84 business logic)
         # feeds one record. Key absent means the LED has never been
         # commanded (state 0/None).
         self.applied = {}
@@ -470,7 +470,7 @@ class LEDButton(threading.Thread):
 
 
     def _handle_led_command(self, payload, port_no_led=None):
-        """Handle one AEI type-6 LED command message (GLOSSARY: LED command
+        """Handle one AEI LED command message (GLOSSARY: LED command
         message). The message's cmd selects the command:
 
         0 - LED query: publish board state message(s) carrying code_id
@@ -648,12 +648,13 @@ class LEDButton(threading.Thread):
 
     def data_process(self, payload):
         try:
-            # AEI type-6 LED command without a top-level port_no (query-all
-            # code_id=0, multi-port set code_id=2): _route_to_device fanned
-            # it out to every board, so bypass the board-local port filter
-            # below and let _handle_led_command apply only this board's
-            # own ports.
-            if payload['type'] == 6 and 'port_no' not in payload:
+            # AEI LED command without a top-level port_no (query-all cmd=0,
+            # multi-port set cmd=2): _route_to_device fanned it out to every
+            # board, so bypass the board-local port filter below and let
+            # _handle_led_command apply only this board's own ports. LED
+            # commands are an AEI-mode construct: the operating mode, not a
+            # payload property, selects this path (see ADR 0002).
+            if settings.DEVICE_TYPE == 1 and 'port_no' not in payload:
                 self._handle_led_command(payload)
                 return True
 
@@ -668,7 +669,7 @@ class LEDButton(threading.Thread):
                     return
                 port_no_led = port_no - 2
 
-            if payload['type'] == 6:
+            if settings.DEVICE_TYPE == 1:
                 self._handle_led_command(payload, port_no_led)
 
             # except Exception as err:

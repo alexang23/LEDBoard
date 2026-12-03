@@ -16,8 +16,12 @@ _Avoid_: device type 0, IPC mode
 
 ### Messages
 
+**AEI command topic**:
+The MQTT topic on which inbound LED command messages arrive in AEI mode: `{MQTT_TOPIC}/LEDBoard/cmd`. The board publishes its outbound messages to `{MQTT_TOPIC}/LEDBoard` without subscribing to it, so commands and board publications never mix (see ADR 0002).
+_Avoid_: LEDBoard topic used alone, command topic
+
 **LED command message**:
-An inbound MQTT message carrying type 6 whose `cmd` selects the command: 0 = LED query, 1 = set one LED (one named LED on one port to one state), 2 = set whole ports (one LED state code per port, applied atomically per board). A message with a missing or unknown `cmd` is ignored. Type 6 is the LED-traffic code, shared with outbound board state and event messages in AEI mode. Formerly keyed `code_id`; renamed to `cmd` because the outbound board state message's `code_id` is an unrelated status-value namespace (see ADR 0001).
+An inbound MQTT message on the AEI command topic whose `cmd` selects the command: 0 = LED query, 1 = set one LED (one named LED on one port to one state), 2 = set whole ports (one LED state code per port, applied atomically per board). The message carries no `type` property: the topic, not a payload property, selects it (see ADR 0002). A message with a missing or unknown `cmd` is ignored. Formerly keyed `code_id` (renamed to `cmd`, see ADR 0001) and formerly selected by a payload `type` 6, which the AEI sender no longer includes.
 _Avoid_: LED control message, type-6 message used alone, LED command without cmd, calling the command selector code_id
 
 **LED query**:

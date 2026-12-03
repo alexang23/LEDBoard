@@ -236,6 +236,7 @@ class MQTTSvc(Thread):
             self.mqttc = client
             await client.subscribe(self.topic, settings.MQTT_QOS)
             await client.subscribe(f"{self.topic}/Request", settings.MQTT_QOS)
+            await client.subscribe(f"{self.topic}/LEDBoard/cmd", settings.MQTT_QOS)
             await client.subscribe(self.topic_server, settings.MQTT_QOS)
             await client.subscribe(f"{self.topic_server}/Process", settings.MQTT_QOS)
             await client.subscribe(f"{self.topic_server}/LRC/response", settings.MQTT_QOS)
@@ -387,8 +388,8 @@ class MQTTSvc(Thread):
 
     def _route_to_device(self, data):
         if 'port_no' not in data:
-            # AEI type-6 LED command without a top-level port_no (query-all
-            # code_id=0, multi-port set code_id=2): fan out to every enabled
+            # AEI LED command without a top-level port_no (query-all cmd=0,
+            # multi-port set cmd=2): fan out to every enabled
             # board; each board answers/applies only for its own ports.
             self.controller.device.on_notify(data)
             if settings.LEDBOARD2_ENABLE:
@@ -414,17 +415,15 @@ class MQTTSvc(Thread):
             return
         payload = json.loads(raw_payload)
 
-        # AEI mode: type-6 LED control arrives on the base topic
-        if payload.get('type') == 6:
-            await self._handle_aei_message(topic, qos, raw_payload, retain)
-            return
-
         if 'port_no' in payload and payload['port_no'] > settings.LOAD_PORT_NUMBER:
             self.logger.info(f"######## exclude ######## (port_no={payload['port_no']} > LOAD_PORT_NUMBER={settings.LOAD_PORT_NUMBER})")
             return
 
         if 'type' in payload:
-            if payload['type'] in [1, 3, 5]:
+            # type 6 was the legacy base-topic AEI LED command selector; LED
+            # commands arrive on {topic}/LEDBoard/cmd now (ADR 0002) and are
+            # excluded here.
+            if payload['type'] in [1, 3, 5, 6]:
                 self.logger.info(f"######## exclude ########")
                 return
 
@@ -469,11 +468,6 @@ class MQTTSvc(Thread):
         if 'port_no' in payload and payload['port_no'] > settings.LOAD_PORT_NUMBER:
             self.logger.info(f"######## exclude ######## (port_no={payload['port_no']} > LOAD_PORT_NUMBER={settings.LOAD_PORT_NUMBER})")
             return
-
-        if 'type' in payload:
-            if payload['type'] != 6:
-                self.logger.info(f"######## exclude ########")
-                return
 
         self._route_to_device(payload)
 
@@ -525,6 +519,9 @@ class MQTTSvc(Thread):
         try:
             if topic.endswith("Process"):
                 await self._handle_process_message(topic, qos, raw_payload, retain)
+            elif topic.endswith(f"{self.topic}/LEDBoard/cmd"):
+                # AEI mode: LED command messages arrive on {topic}/LEDBoard/cmd
+                await self._handle_aei_message(topic, qos, raw_payload, retain)
             elif topic.endswith(str(self.topic)):
                 await self._handle_ipc_message(topic, qos, raw_payload, retain)
             elif topic.endswith("response"):

@@ -1,10 +1,10 @@
-"""Publish a type-6 AEI LED command message to a live MQTT broker.
+"""Publish an AEI LED command message to a live MQTT broker.
 
 Companion to tests/test_aei_led_control.py for manual verification against a
-running LEDBoard application (DEVICE_TYPE=1, AEI mode). The application subscribes
-to f"{MQTT_TOPIC}" (mqtt_svc2.connect_MQTT_service) and selects the AEI
-handler by the payload's type == 6, so by default this script publishes to
-the base topic ("IPC").
+running LEDBoard application (DEVICE_TYPE=1, AEI mode). The application
+subscribes to f"{MQTT_TOPIC}/LEDBoard/cmd" (mqtt_svc2.connect_MQTT_service)
+and selects the AEI handler by the topic (ADR 0002), so by default this
+script publishes to the AEI command topic ("IPC/LEDBoard/cmd").
 
 The message's cmd selects the command (see GLOSSARY: LED command
 message):
@@ -20,7 +20,7 @@ Examples:
     uv run python tests/send_aei_test_message.py --cmd 0
     uv run python tests/send_aei_test_message.py --cmd 0 --port-no 1
     uv run python tests/send_aei_test_message.py --cmd 2 --ports 1=1204 --ports 2=0350
-    uv run python tests/send_aei_test_message.py --host 192.168.1.50 --topic IPC
+    uv run python tests/send_aei_test_message.py --host 192.168.1.50 --topic IPC/LEDBoard/cmd
 
 Expected behaviour on the board: cmd=1 sets the LED named by --led-no
 (1=Switch, 2=RFID, 3=E84, 4=Port) on the port given by --port-no to the
@@ -52,13 +52,13 @@ LED_STATES = {
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Publish a type-6 AEI LED command message.'
+        description='Publish an AEI LED command message.'
     )
     parser.add_argument('--host', default=settings.MQTT_IP,
                         help='MQTT broker host (default: %(default)s)')
     parser.add_argument('--port', type=int, default=settings.MQTT_PORT,
                         help='MQTT broker port (default: %(default)s)')
-    parser.add_argument('--topic', default=settings.MQTT_TOPIC,
+    parser.add_argument('--topic', default=f'{settings.MQTT_TOPIC}/LEDBoard/cmd',
                         help='topic to publish to (default: %(default)s)')
     parser.add_argument('--cmd', type=int, default=1, choices=[0, 1, 2],
                         help='command: 0=query led_states, 1=set one LED, '
@@ -79,7 +79,7 @@ def main():
                              'in Switch/RFID/E84/Port order); repeatable')
     args = parser.parse_args()
 
-    payload = {'type': 6, 'cmd': args.cmd}
+    payload = {'cmd': args.cmd}
     if args.cmd == 0:
         if not args.all:
             payload['port_no'] = args.port_no
