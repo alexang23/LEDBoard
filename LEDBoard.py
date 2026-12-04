@@ -64,7 +64,10 @@ async def add_process_time_header(request: Request, call_next):
     # Access the content of the request body and log it if present
     body = await request.body()
     if body:
-        glogger.info(f'{request.method} {request.url.path} body: {body.decode("utf-8", errors="replace")}')
+        # merge a multi-line body (e.g. pretty-printed JSON) into one line
+        text = ' '.join(body.decode('utf-8', errors='replace').split())
+        client = f'{request.client.host}:{request.client.port}' if request.client else '-'
+        glogger.info(f'{client} - "{request.method} {request.url.path} HTTP/{request.scope.get("http_version", "1.1")}" body: {text}')
 
     # request.body() consumed the receive channel, and downstream handlers get
     # a fresh Request over the same channel, so replay the body for them.
