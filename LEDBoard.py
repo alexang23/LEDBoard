@@ -61,9 +61,23 @@ async def add_process_time_header(request: Request, call_next):
     # header = request.headers
     # print(f"Request Header: {str(header)}")
     
-    # # Access the content of the request body
-    # body = await request.body()
-    # print(f"Request Body: {body.decode()}")
+    # Access the content of the request body and log it if present
+    body = await request.body()
+    if body:
+        glogger.info(f'{request.method} {request.url.path} body: {body.decode("utf-8", errors="replace")}')
+
+    # request.body() consumed the receive channel, and downstream handlers get
+    # a fresh Request over the same channel, so replay the body for them.
+    body_replayed = False
+
+    async def replay_receive():
+        nonlocal body_replayed
+        if body_replayed:
+            return {'type': 'http.disconnect'}
+        body_replayed = True
+        return {'type': 'http.request', 'body': body, 'more_body': False}
+
+    request._receive = replay_receive
 
     response = await call_next(request)
     process_time = time.time() - start_time
