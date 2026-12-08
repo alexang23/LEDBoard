@@ -1,5 +1,5 @@
-"""Tests for event-driven LEDButton.run() wakeup and immediate coalesced
-SerialPortHandler.flush() in device_io.py.
+"""Tests for event-driven LEDButton.run() wakeup and post-frame serial writes
+in device_io.py.
 """
 
 import queue
@@ -8,19 +8,16 @@ import time
 from unittest.mock import MagicMock
 
 from config import settings
-from device_io import BUTTON_BIT_IDX, LEDButton, SerialPortHandler, initialize
+from device_io import LEDButton, SerialPortHandler, initialize
 
 
 class FakePySerial:
     """In-memory stand-in for serial.Serial recording writes and feeding bytes."""
 
-    def __init__(self, read_chunks=None):
+    def __init__(self):
         self.is_open = True
         self.writes = []
         self._read_bytes = queue.Queue()
-        for chunk in (read_chunks or []):
-            for b in chunk:
-                self._read_bytes.put(bytes([b]))
 
     def feed(self, frame: bytes):
         for b in frame:
@@ -46,7 +43,7 @@ class FakePySerial:
         self.is_open = False
 
 
-def make_handler(last_frame=None, wake_event=None, is_open=True):
+def make_handler(wake_event=None, is_open=True):
     """Build a SerialPortHandler without opening a real COM port or sleeping."""
     handler = SerialPortHandler.__new__(SerialPortHandler)
     handler.port = 'COM_TEST'
@@ -61,8 +58,6 @@ def make_handler(last_frame=None, wake_event=None, is_open=True):
     handler.ser.is_open = is_open
     handler.incoming_queue = queue.Queue(maxsize=500)
     handler.outgoing_queue = queue.Queue()
-    handler._write_lock = threading.Lock()
-    handler._last_frame = last_frame
     handler.running = False
     handler.reconnect = False
     handler.last_update = time.time()
@@ -70,111 +65,112 @@ def make_handler(last_frame=None, wake_event=None, is_open=True):
     return handler
 
 
-def test_flush_coalesces_four_led_commands_into_one_frame():
-    base = bytes(initialize)
-    handler = make_handler(last_frame=base)
-
-    # Port 1: Switch=10, RFID=26, E84=18, Port=2 -> all Blue [48, 48, 49]
-    for idx in (10, 26, 18, 2):
-        handler.write(['C', idx, [48, 48, 49]])
-
-    assert handler.flush() is True
-    assert len(handler.ser.writes) == 1
-    written = handler.ser.writes[0]
-    assert len(written) == 34
-    for idx in (10, 26, 18, 2):
-        assert list(written[idx:idx + 3]) == [48, 48, 49]
-    assert handler.outgoing_queue.empty()
-
-
-def test_flush_clears_all_button_bits_from_base_frame():
-    base = bytearray(initialize)
-    for btn_idx in BUTTON_BIT_IDX:
-        base[btn_idx] = 49  # simulate stale pressed bits in last frame
-    handler = make_handler(last_frame=bytes(base))
-
-    handler.write(['C', 2, [48, 49, 48]])  # Port1 Green
-    assert handler.flush() is True
-
-    written = handler.ser.writes[0]
-    for btn_idx in BUTTON_BIT_IDX:
-        assert written[btn_idx] == 48
-    assert list(written[2:5]) == [48, 49, 48]
-
-
-def test_back_to_back_flushes_preserve_earlier_port_leds():
-    handler = make_handler(last_frame=bytes(initialize))
-
-    # First flush: Port 1 Switch -> Blue
-    handler.write(['C', 10, [48, 48, 49]])
-    assert handler.flush() is True
-
-    # Second flush before board echoes: Port 2 Switch -> Red
-    handler.write(['C', 14, [49, 48, 48]])
-    assert handler.flush() is True
-
-    assert len(handler.ser.writes) == 2
-    second = handler.ser.writes[1]
-    assert list(second[10:13]) == [48, 48, 49]  # Port 1 preserved
-    assert list(second[14:17]) == [49, 48, 48]  # Port 2 applied
-
-
-def test_flush_noops_and_keeps_queue_before_first_board_frame():
-    handler = make_handler(last_frame=None)
-    handler.write(['C', 2, [48, 49, 48]])
-
-    assert handler.flush() is False
-    assert handler.ser.writes == []
-    assert not handler.outgoing_queue.empty()
-
-
-def test_flush_noops_when_port_closed():
-    handler = make_handler(last_frame=bytes(initialize), is_open=False)
-    handler.write(['C', 2, [48, 49, 48]])
-
-    assert handler.flush() is False
-    assert handler.ser.writes == []
-    assert not handler.outgoing_queue.empty()
-
-
-def test_read_loop_sets_wake_event_and_keeps_flushed_frame_across_stale_echo():
+def test_read_loop_merges_commands_on_frame_end_and_sets_wake_event():
     wake = threading.Event()
-    handler = make_handler(last_frame=None, wake_event=wake)
-
+    handler = make_handler(wake_event=wake)
     initial_frame = bytes(initialize)
+
     handler.running = True
     t = threading.Thread(target=handler._read_loop, daemon=True)
     t.start()
     try:
-        # 1. Board sends initial frame -> _last_frame initialized & wake_event set.
+        # 1. Initial frame arrives -> queued & wake_event set.
         handler.ser.feed(initial_frame)
         assert wake.wait(timeout=1.0)
         assert handler.read(block=False) == initial_frame
-        assert handler._last_frame == initial_frame
 
-        # 2. Immediate flush updates Port 1 Switch -> Blue.
-        handler.write(['C', 10, [48, 48, 49]])
-        assert handler.flush() is True
-        flushed_frame = handler.ser.writes[0]
-        assert handler._last_frame == flushed_frame
+        # 2. Enqueue 4 LED commands (Port 1 all Blue) -> merged on next frame end.
+        for idx in (10, 26, 18, 2):
+            handler.write(['C', idx, [48, 48, 49]])
+        assert handler.ser.writes == []
 
-        # 3. Board sends an unchanged in-flight frame (same as prev_income):
-        #    _last_frame must NOT revert to initial_frame.
         handler.ser.feed(initial_frame)
-        time.sleep(0.08)
-        assert handler._last_frame == flushed_frame
+        deadline = time.monotonic() + 1.0
+        while not handler.ser.writes and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert len(handler.ser.writes) == 1
+        written = handler.ser.writes[0]
+        for idx in (10, 26, 18, 2):
+            assert list(written[idx:idx + 3]) == [48, 48, 49]
 
-        # 4. Board echoes the flushed frame -> queued & wake_event set.
+        # 3. Board echoes written frame -> queued & wake_event set.
         wake.clear()
-        handler.ser.feed(flushed_frame)
+        handler.ser.feed(written)
         assert wake.wait(timeout=1.0)
-        assert handler.read(block=False) == flushed_frame
+        assert handler.read(block=False) == written
     finally:
         handler.running = False
         t.join(timeout=1.0)
 
 
-def test_run_wakes_immediately_on_notify_and_flushes_in_one_frame(monkeypatch, tmp_path):
+def test_read_loop_suppresses_10th_frame_heartbeat_when_writing_command():
+    wake = threading.Event()
+    handler = make_handler(wake_event=wake)
+    initial_frame = bytes(initialize)
+
+    handler.running = True
+    t = threading.Thread(target=handler._read_loop, daemon=True)
+    t.start()
+    try:
+        # First frame (sets prev_income) + 9 identical frames (income_count -> 9).
+        handler.ser.feed(initial_frame)
+        assert wake.wait(timeout=1.0)
+        assert handler.read(block=False) == initial_frame
+        wake.clear()
+
+        for _ in range(9):
+            handler.ser.feed(initial_frame)
+        # Wait until the 9 frames are consumed.
+        time.sleep(0.1)
+        assert handler.read(block=False) is None
+
+        # Queue a command right before the 10th identical frame arrives.
+        handler.write(['C', 10, [48, 48, 49]])
+        handler.ser.feed(initial_frame)
+
+        deadline = time.monotonic() + 1.0
+        while not handler.ser.writes and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert len(handler.ser.writes) == 1
+
+        # The stale 10th frame must NOT be queued as a heartbeat while the
+        # command echo is pending.
+        time.sleep(0.05)
+        assert handler.read(block=False) is None
+    finally:
+        handler.running = False
+        t.join(timeout=1.0)
+
+
+def test_read_loop_still_queues_changed_frame_when_writing_command():
+    wake = threading.Event()
+    handler = make_handler(wake_event=wake)
+    initial_frame = bytes(initialize)
+    button_frame = bytearray(initialize)
+    button_frame[1] = 49  # button 1 pressed
+    button_frame = bytes(button_frame)
+
+    handler.running = True
+    t = threading.Thread(target=handler._read_loop, daemon=True)
+    t.start()
+    try:
+        handler.ser.feed(initial_frame)
+        assert wake.wait(timeout=1.0)
+        assert handler.read(block=False) == initial_frame
+        wake.clear()
+
+        handler.write(['C', 10, [48, 48, 49]])
+        handler.ser.feed(button_frame)
+
+        assert wake.wait(timeout=1.0)
+        assert handler.read(block=False) == button_frame
+        assert len(handler.ser.writes) == 1
+    finally:
+        handler.running = False
+        t.join(timeout=1.0)
+
+
+def test_run_wakes_immediately_on_notify_and_publishes_on_echo(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(settings, 'DEVICE_TYPE', 1)
 
@@ -188,11 +184,10 @@ def test_run_wakes_immediately_on_notify_and_flushes_in_one_frame(monkeypatch, t
                 publish_event.set()
             return True
 
-    # Build a FakeSerialHandler whose _read_loop runs over FakePySerial
     created_handlers = []
 
     def fake_serial_handler(port, board, controller, logger, logger_led, wake_event=None):
-        h = make_handler(last_frame=bytes(initialize), wake_event=wake_event)
+        h = make_handler(wake_event=wake_event)
         h.controller = controller
         h.start = lambda: None
         h.stop = lambda: setattr(h, 'running', False)
@@ -214,18 +209,20 @@ def test_run_wakes_immediately_on_notify_and_flushes_in_one_frame(monkeypatch, t
         for led_no in range(1, 5):
             dev.on_notify({'port_no': 1, 'cmd': 1, 'led_no': led_no, 'led_state': 2})
 
-        # Wait for the single coalesced write (must happen well below the 1s wait)
+        # run() must wake and enqueue all 4 serial commands well under 1s.
         deadline = time.monotonic() + 0.5
-        while not handler.ser.writes and time.monotonic() < deadline:
+        while handler.outgoing_queue.qsize() < 4 and time.monotonic() < deadline:
             time.sleep(0.005)
-        write_elapsed = time.monotonic() - t0
+        wake_elapsed = time.monotonic() - t0
 
-        assert len(handler.ser.writes) == 1
-        assert write_elapsed < 0.2
+        assert handler.outgoing_queue.qsize() == 4
+        assert wake_elapsed < 0.2
 
-        # Simulate the board echoing the written frame -> MQTT LED update fires
-        echo = handler.ser.writes[0]
-        handler.incoming_queue.put_nowait(echo)
+        # Simulate the board echoing the updated frame -> MQTT LED update fires.
+        echo = bytearray(initialize)
+        for idx in (10, 26, 18, 2):
+            echo[idx:idx + 3] = bytes([48, 48, 49])
+        handler.incoming_queue.put_nowait(bytes(echo))
         handler._wake_event.set()
 
         assert publish_event.wait(timeout=0.5)
