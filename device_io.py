@@ -23,6 +23,12 @@ DEFAULT_PORT = 'COM14' if sys.platform == 'win32' else '/dev/ttyUSB0'
 
 READER_JOIN_TIMEOUT = 2.0  # seconds; bounded so a wedged reader can't hang stop()
 
+# Frame positions of the 8 button bits (mirrors LEDButton.idx): an immediately
+# flushed command frame is built from the board's last reported frame, so these
+# bytes are forced to '0' to match 'B' ack semantics (a stale pressed bit must
+# not re-latch a released button).
+BUTTON_BIT_IDX = (1, 5, 9, 13, 17, 21, 25, 29)
+
 def led_frame(bit_index: int | None = None, start: str = 'A') -> tuple[int, ...]:
     """
     Build a 34-byte LED board frame: start char + 32 ASCII '0'/'1' payload + 'B'.
@@ -155,7 +161,7 @@ def led2text(data_orig: bytes, encoding: str = 'utf-8', logger=None) -> str:
     return final_description
 
 class SerialPortHandler:
-    def __init__(self, port=DEFAULT_PORT, board=1, controller=None, baudrate=9600, timeout=0.5, max_queue_size=500, logger=None, logger_led=None):
+    def __init__(self, port=DEFAULT_PORT, board=1, controller=None, baudrate=9600, timeout=0.5, max_queue_size=500, logger=None, logger_led=None, wake_event=None):
         self.port = port
         self.board = board
         self.controller = controller
@@ -163,6 +169,7 @@ class SerialPortHandler:
         self.timeout = timeout
         self.logger = logger
         self.logger_led = logger_led
+        self._wake_event = wake_event
 
         self.ser = serial.Serial(port, baudrate, timeout=timeout)
         self.ser.reset_input_buffer()
@@ -171,6 +178,11 @@ class SerialPortHandler:
         # Queues
         self.incoming_queue = queue.Queue(maxsize=max_queue_size)
         self.outgoing_queue = queue.Queue()
+
+        # Serializes ser.write() and _last_frame updates between flush()
+        # (called from LEDButton.run) and the frame-completion path in _read_loop.
+        self._write_lock = threading.Lock()
+        self._last_frame = None
 
         self.running = False
         self.reconnect = False
@@ -231,6 +243,8 @@ class SerialPortHandler:
                 dtime = time.time() - self.last_update
                 if dtime > settings.LEDBOARD_RECONNECT_BACKOFF:
                     self.reconnect = True
+                    if self._wake_event is not None:
+                        self._wake_event.set()
 
                 byte = self.ser.read(1)
                 if not byte:
@@ -264,34 +278,40 @@ class SerialPortHandler:
                         # merged frame is written to the board, so commands reach the board
                         # with minimum latency. If outgoing_queue is empty here, buffer is
                         # passed through unmutated.
-                        if not self.outgoing_queue.empty():
-                            data = None 
-                            try:
-                                while not self.outgoing_queue.empty():
-                                    data = self.outgoing_queue.get_nowait() # Get item
-                                    if data[0] == 'C': # color command
-                                        buffer[data[1]] = data[2][0]
-                                        buffer[data[1]+1] = data[2][1]
-                                        buffer[data[1]+2] = data[2][2]
-                                    elif data[0] == 'B': # button command
-                                        buffer[data[1]] = 48
-                                
-                                if self.ser.is_open:
-                                    if settings.LEDBOARD_DEBUG_ENABLE:
-                                        print(f"board {self.board}: >>>>>> write {bytes(buffer)}  # {self.led2text(bytes(buffer))}")
-                                    self.logger_led.info(f"board {self.board}: >>>>>> write {bytes(buffer)}  # {self.led2text(bytes(buffer))}")
-                                    self.ser.write(bytes(buffer))
-                                    self.outgoing_queue.task_done() # Item processed
-                                else:
-                                    # Port not open, requeue the item
-                                    self.logger.error(f"board {self.board}: Warning: Serial port not open in _read_loop. Requeuing data: {buffer}")
-                            except queue.Empty:
-                                # Queue became empty between check and get, do nothing.
-                                pass
-                            except serial.SerialException as se_write:
-                                self.logger.error(f"board {self.board}: Serial port write error in _read_loop: {str(se_write)}. Requeuing data: {buffer}")
-                            except Exception as e_prio_write:
-                                self.logger.error(f"board {self.board}: Error during prioritized outgoing write in _read_loop: {str(e_prio_write)}")
+                        with self._write_lock:
+                            if len(raw_frame) == 34 and (self._last_frame is None or raw_frame != prev_income):
+                                self._last_frame = raw_frame
+                            if not self.outgoing_queue.empty():
+                                data = None
+                                try:
+                                    while not self.outgoing_queue.empty():
+                                        data = self.outgoing_queue.get_nowait() # Get item
+                                        if data[0] == 'C': # color command
+                                            buffer[data[1]] = data[2][0]
+                                            buffer[data[1]+1] = data[2][1]
+                                            buffer[data[1]+2] = data[2][2]
+                                        elif data[0] == 'B': # button command
+                                            buffer[data[1]] = 48
+                                        self.outgoing_queue.task_done() # Item processed
+
+                                    if self.ser.is_open:
+                                        frame = bytes(buffer)
+                                        if settings.LEDBOARD_DEBUG_ENABLE:
+                                            print(f"board {self.board}: >>>>>> write {frame}  # {self.led2text(frame)}")
+                                        self.logger_led.info(f"board {self.board}: >>>>>> write {frame}  # {self.led2text(frame)}")
+                                        self.ser.write(frame)
+                                        if len(frame) == 34:
+                                            self._last_frame = frame
+                                    else:
+                                        # Port not open, requeue the item
+                                        self.logger.error(f"board {self.board}: Warning: Serial port not open in _read_loop. Requeuing data: {buffer}")
+                                except queue.Empty:
+                                    # Queue became empty between check and get, do nothing.
+                                    pass
+                                except serial.SerialException as se_write:
+                                    self.logger.error(f"board {self.board}: Serial port write error in _read_loop: {str(se_write)}. Requeuing data: {buffer}")
+                                except Exception as e_prio_write:
+                                    self.logger.error(f"board {self.board}: Error during prioritized outgoing write in _read_loop: {str(e_prio_write)}")
                         # --- END: New logic to prioritize outgoing queue ---
 
                         try:
@@ -316,6 +336,8 @@ class SerialPortHandler:
                                 income_count = 0
                             if send_income:
                                 self.incoming_queue.put_nowait(income)
+                                if self._wake_event is not None:
+                                    self._wake_event.set()
                         except queue.Full:
                             self.logger.error(f"board {self.board}: Warning: Incoming queue full. Dropping line.")
 
@@ -331,6 +353,56 @@ class SerialPortHandler:
             except Exception as err:
                 self.logger.error(f"board {self.board}: Serial port read error: {str(err)}")
                 self.reconnect = True
+                if self._wake_event is not None:
+                    self._wake_event.set()
+
+    def flush(self):
+        """Coalesce all queued outgoing commands into one 34-byte frame and
+        write it immediately instead of waiting for the board's next frame.
+
+        Returns True when a frame was written, False when nothing was sent
+        (queue empty, port closed, or no board frame has been seen yet — in
+        which case queued items remain for _read_loop's frame-end merge).
+        """
+        with self._write_lock:
+            if self.outgoing_queue.empty() or not self.ser.is_open:
+                return False
+            if self._last_frame is None or len(self._last_frame) != 34:
+                return False
+            merged = bytearray(self._last_frame)
+            for btn_idx in BUTTON_BIT_IDX:
+                merged[btn_idx] = 48
+            applied = False
+            while True:
+                try:
+                    data = self.outgoing_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if data[0] == 'C': # color command
+                    merged[data[1]] = data[2][0]
+                    merged[data[1] + 1] = data[2][1]
+                    merged[data[1] + 2] = data[2][2]
+                    applied = True
+                elif data[0] == 'B': # button command
+                    merged[data[1]] = 48
+                    applied = True
+                self.outgoing_queue.task_done()
+            if not applied:
+                return False
+            frame = bytes(merged)
+            try:
+                if settings.LEDBOARD_DEBUG_ENABLE:
+                    print(f"board {self.board}: >>>>>> flush {frame}  # {self.led2text(frame)}")
+                self.logger_led.info(f"board {self.board}: >>>>>> flush {frame}  # {self.led2text(frame)}")
+                self.ser.write(frame)
+                self._last_frame = frame
+                return True
+            except serial.SerialException as se_write:
+                self.logger.error(f"board {self.board}: Serial port write error in flush: {str(se_write)}")
+                return False
+            except Exception as e_flush:
+                self.logger.error(f"board {self.board}: Error during flush: {str(e_flush)}")
+                return False
 
     def write(self, data):
         """Queue data to be written asynchronously."""
@@ -358,6 +430,10 @@ class LEDButton(threading.Thread):
         self.stop = False
         self.svr_enable = True
         self.cmd_queue = collections.deque()
+        # Signaled by on_notify(), stop_and_wait(), and SerialPortHandler when
+        # a board frame arrives or reconnect triggers, so run() wakes
+        # immediately instead of waiting out a blocking read timeout.
+        self._wake_event = threading.Event()
         self.timeout = 30
         self.lastTime = time.time()
         self.count = 0
@@ -579,6 +655,7 @@ class LEDButton(threading.Thread):
 
     def on_notify(self, data):
         self.cmd_queue.append(data)
+        self._wake_event.set()
 
     def set_led(self, fname, port_no, color, data=None, from_blinker=False):
         try:
@@ -854,12 +931,14 @@ class LEDButton(threading.Thread):
         # then close the underlying serial handler (reader thread + port).
         if threading.current_thread() is not self:
             self.stop = True
+            self._wake_event.set()
             if self.is_alive():
                 self.join(timeout=timeout)
                 if timeout is not None and self.is_alive():
                     self.logger.warning(f"board {self.board}: thread did not exit within {timeout}s during stop_and_wait")
         else:
             self.stop = True
+            self._wake_event.set()
         if self.device is not None:
             try:
                 self.device.stop()
@@ -898,7 +977,7 @@ class LEDButton(threading.Thread):
     def run(self):
 
         try:
-            self.device = SerialPortHandler(port=self.devPath, board=self.board, controller=self, logger=self.logger, logger_led=self.logger_led)
+            self.device = SerialPortHandler(port=self.devPath, board=self.board, controller=self, logger=self.logger, logger_led=self.logger_led, wake_event=self._wake_event)
             self.device.start()
 
         except Exception as err:
@@ -921,19 +1000,27 @@ class LEDButton(threading.Thread):
                     self.send_event(True, 128, 2, 'reconnect device', self.board)
                     self.logger.warning(f"board {self.board}, device is None. reconnect device")
                     time.sleep(5)
-                    self.device = SerialPortHandler(port=self.devPath, board=self.board, controller=self, logger=self.logger, logger_led=self.logger_led)
+                    self.device = SerialPortHandler(port=self.devPath, board=self.board, controller=self, logger=self.logger, logger_led=self.logger_led, wake_event=self._wake_event)
                     self.device.start()
                     time.sleep(3)
                     self.initial_status()
                     continue
 
+                # Clear before inspecting cmd_queue / incoming_queue so any
+                # command or frame arriving after this point re-arms the event.
+                self._wake_event.clear()
+
                 # device write
+                did_cmd = False
                 while self.cmd_queue :
                     if not self.device.ser.is_open:
                         break
                     data = self.cmd_queue.popleft()
                     if self.svr_enable :
                         self.data_process(data)
+                        did_cmd = True
+                if did_cmd:
+                    self.device.flush()
 
                 if self.device.reconnect:
                     if self.stop:
@@ -941,14 +1028,16 @@ class LEDButton(threading.Thread):
                     self.send_event(True, 128, 2, 'reconnect device', self.board)
                     self.logger.warning(f"board {self.board} reconnect device")
                     self.device.stop()
-                    self.device = SerialPortHandler(port=self.devPath, board=self.board, controller=self, logger=self.logger, logger_led=self.logger_led)
+                    self.device = SerialPortHandler(port=self.devPath, board=self.board, controller=self, logger=self.logger, logger_led=self.logger_led, wake_event=self._wake_event)
                     self.device.start()
                     self.initial_status()
                     continue
 
-                buf = self.device.read(timeout=1)
+                buf = self.device.read(block=False)
 
                 if buf is None:
+                    if not self.cmd_queue and not self.device.reconnect and not self.stop:
+                        self._wake_event.wait(timeout=1.0)
                     continue
 
                 if len(buf) != 34:
