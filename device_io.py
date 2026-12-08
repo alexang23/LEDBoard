@@ -23,6 +23,12 @@ DEFAULT_PORT = 'COM14' if sys.platform == 'win32' else '/dev/ttyUSB0'
 
 READER_JOIN_TIMEOUT = 2.0  # seconds; bounded so a wedged reader can't hang stop()
 
+# Frame positions of the 8 button bits (mirrors LEDButton.idx): an
+# immediately flushed command frame is built from the board's last reported
+# frame, so these bytes are forced to '0' there to match the 'B' ack
+# semantics (a stale pressed bit must not re-latch a released button).
+BUTTON_BIT_IDX = (1, 5, 9, 13, 17, 21, 25, 29)
+
 def led_frame(bit_index: int | None = None, start: str = 'A') -> tuple[int, ...]:
     """
     Build a 34-byte LED board frame: start char + 32 ASCII '0'/'1' payload + 'B'.
@@ -155,11 +161,16 @@ def led2text(data_orig: bytes, encoding: str = 'utf-8', logger=None) -> str:
     return final_description
 
 class SerialPortHandler:
-    def __init__(self, port=DEFAULT_PORT, board=1, controller=None, baudrate=9600, timeout=0.5, max_queue_size=500, logger=None, logger_led=None):
+    def __init__(self, port=DEFAULT_PORT, board=1, controller=None, baudrate=9600, timeout=0.05, max_queue_size=500, logger=None, logger_led=None):
         self.port = port
         self.board = board
         self.controller = controller
         self.baudrate = baudrate
+        # Serial read timeout: short by design. The frame parser is
+        # byte-driven and does not depend on it; the small value just makes
+        # the reader loop wake often enough to flush queued commands
+        # promptly (see write / _flush_pending_commands) instead of waiting
+        # out a long read for the board's next frame.
         self.timeout = timeout
         self.logger = logger
         self.logger_led = logger_led
@@ -171,6 +182,11 @@ class SerialPortHandler:
         # Queues
         self.incoming_queue = queue.Queue(maxsize=max_queue_size)
         self.outgoing_queue = queue.Queue()
+
+        # Set by write() so the reader loop flushes pending commands
+        # immediately instead of waiting for the board's next frame to
+        # merge them into.
+        self._write_pending = threading.Event()
 
         self.running = False
         self.reconnect = False
@@ -231,6 +247,15 @@ class SerialPortHandler:
                 dtime = time.time() - self.last_update
                 if dtime > settings.LEDBOARD_RECONNECT_BACKOFF:
                     self.reconnect = True
+
+                # Flush queued commands to the board right away instead of
+                # waiting for the board's next state frame to merge them
+                # into (write() sets _write_pending). publish-on-echo in
+                # run() is unchanged: the board state message still goes out
+                # only after the board's own frame confirms the applied
+                # state.
+                if self._write_pending.is_set() and self.ser.is_open:
+                    self._flush_pending_commands()
 
                 byte = self.ser.read(1)
                 if not byte:
@@ -332,9 +357,59 @@ class SerialPortHandler:
                 self.logger.error(f"board {self.board}: Serial port read error: {str(err)}")
                 self.reconnect = True
 
+    def _flush_pending_commands(self):
+        """Write queued commands to the board immediately as a standalone
+        34-byte frame, instead of waiting for the board's next state frame
+        to merge into (the former path bounded command latency by the
+        board's frame period).
+
+        The base frame is the board's last reported (raw) frame; the
+        commanded LED bytes are written over it. Every button byte is
+        forced to '0' (same effect as a 'B' ack) because base is a
+        snapshot up to one frame period old: re-sending a pressed bit the
+        board has already had acked would re-latch a released button as a
+        phantom press. A held button is unaffected - the board re-asserts
+        the bit itself.
+
+        Runs only on the reader thread, so the ser.write below and the
+        merge write in the frame-completion path are serialized by the
+        loop structure; no extra lock is needed. If no board frame has
+        been seen yet (or the queue drains empty because a frame arrived
+        first and merged everything), this falls through and the normal
+        merge-on-frame path applies the commands.
+        """
+        self._write_pending.clear()
+        if not self.ser.is_open:
+            return
+        base = bytes(self.prev_income)
+        if len(base) != 34:
+            return # no board frame seen yet: merge-on-frame handles it
+        merged = bytearray(base)
+        while True:
+            try:
+                data = self.outgoing_queue.get_nowait()
+            except queue.Empty:
+                break
+            if data[0] == 'C': # color command
+                merged[data[1]] = data[2][0]
+                merged[data[1] + 1] = data[2][1]
+                merged[data[1] + 2] = data[2][2]
+            elif data[0] == 'B': # button command
+                merged[data[1]] = 48
+        for btn_idx in BUTTON_BIT_IDX:
+            merged[btn_idx] = 48
+        if settings.LEDBOARD_DEBUG_ENABLE:
+            print(f"board {self.board}: >>>>>> flush {bytes(merged)}  # {self.led2text(bytes(merged))}")
+        self.logger_led.info(f"board {self.board}: >>>>>> flush {bytes(merged)}  # {self.led2text(bytes(merged))}")
+        self.ser.write(bytes(merged))
+
     def write(self, data):
         """Queue data to be written asynchronously."""
         self.outgoing_queue.put(data)
+        # Wake the reader loop so the command is flushed to the board
+        # immediately (as a standalone frame) rather than on the board's
+        # next frame boundary.
+        self._write_pending.set()
 
     def read(self, block=True, timeout=None):
         """Read a line from incoming queue."""
@@ -358,6 +433,10 @@ class LEDButton(threading.Thread):
         self.stop = False
         self.svr_enable = True
         self.cmd_queue = collections.deque()
+        # Set by on_notify so run()'s frame wait is interrupted as soon as a
+        # new command is enqueued (the command would otherwise wait until the
+        # blocking read returns before being drained and written).
+        self._cmd_event = threading.Event()
         self.timeout = 30
         self.lastTime = time.time()
         self.count = 0
@@ -579,6 +658,7 @@ class LEDButton(threading.Thread):
 
     def on_notify(self, data):
         self.cmd_queue.append(data)
+        self._cmd_event.set()
 
     def set_led(self, fname, port_no, color, data=None, from_blinker=False):
         try:
@@ -927,6 +1007,11 @@ class LEDButton(threading.Thread):
                     self.initial_status()
                     continue
 
+                # A command may arrive while the wait below blocks: clear
+                # the wake event before draining, so anything enqueued
+                # afterwards re-arms it (on_notify sets it after appending).
+                self._cmd_event.clear()
+
                 # device write
                 while self.cmd_queue :
                     if not self.device.ser.is_open:
@@ -946,7 +1031,15 @@ class LEDButton(threading.Thread):
                     self.initial_status()
                     continue
 
-                buf = self.device.read(timeout=1)
+                # Wait for the board's next frame, but wake immediately when
+                # a new command is enqueued (on_notify sets _cmd_event), so a
+                # command never waits out the whole read timeout before it is
+                # drained and flushed to the board. Short slices keep the
+                # drain responsive; idle cost is one cheap queue.get per
+                # slice.
+                buf = None
+                while buf is None and not self._cmd_event.is_set():
+                    buf = self.device.read(timeout=0.05)
 
                 if buf is None:
                     continue
