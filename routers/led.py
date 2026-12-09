@@ -80,7 +80,9 @@ def _ng(error_code, message):
 
 
 def _port_exists(port_no):
-    """True when port_no exists on this machine: within an enabled board."""
+    """True when port_no exists on this machine: within LOAD_PORT_NUMBER on an enabled board."""
+    if port_no > settings.LOAD_PORT_NUMBER:
+        return False
     if port_no in BOARD1_PORTS:
         return True
     return port_no in BOARD2_PORTS and settings.LEDBOARD2_ENABLE
@@ -113,8 +115,10 @@ async def set_port_led_states(request: Request, body: LedStateRequest):
     if len(body.led_states) != LED_STATES_LENGTH or any(ch not in VALID_LED_STATES for ch in body.led_states):
         return _ng(422, 'invalid led_no/led_state')
 
-    for led_no, digit in enumerate(body.led_states, start=1):
-        device.on_notify({'port_no': body.port_no, 'cmd': 1, 'led_no': led_no, 'led_state': int(digit)})
+    device.on_notify({
+        'cmd': 2,
+        'ports': [{'port_no': body.port_no, 'led_states': body.led_states}],
+    })
 
     return {**_envelope(True), 'Port': {'port_no': body.port_no, 'led_states': body.led_states}}
 
@@ -140,10 +144,16 @@ async def set_ports_led_states(request: Request, body: LedPortsRequest):
         if len(entry.led_states) != LED_STATES_LENGTH or any(ch not in VALID_LED_STATES for ch in entry.led_states):
             return _ng(422, 'invalid led_no/led_state')
 
+    # Group entries by owning board (preserving request order so duplicate
+    # port_no entries remain last-entry-wins) and enqueue one cmd=2 payload
+    # per affected board so each board applies its ports in a single serial write.
+    by_board = {}
     for entry in body.ports:
         device = _device_for_port(request.app.state.tsc, entry.port_no)
-        for led_no, digit in enumerate(entry.led_states, start=1):
-            device.on_notify({'port_no': entry.port_no, 'cmd': 1, 'led_no': led_no, 'led_state': int(digit)})
+        by_board.setdefault(device, []).append({'port_no': entry.port_no, 'led_states': entry.led_states})
+
+    for device, ports in by_board.items():
+        device.on_notify({'cmd': 2, 'ports': ports})
 
     return {
         **_envelope(True),

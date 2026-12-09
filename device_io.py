@@ -277,6 +277,11 @@ class SerialPortHandler:
                                         buffer[data[1]] = data[2][0]
                                         buffer[data[1]+1] = data[2][1]
                                         buffer[data[1]+2] = data[2][2]
+                                    elif data[0] == 'M': # multi-LED color batch command
+                                        for bit_idx, rgb in data[1]:
+                                            buffer[bit_idx] = rgb[0]
+                                            buffer[bit_idx + 1] = rgb[1]
+                                            buffer[bit_idx + 2] = rgb[2]
                                     elif data[0] == 'B': # button command
                                         buffer[data[1]] = 48
                                     self.outgoing_queue.task_done() # Item processed
@@ -572,16 +577,34 @@ class LEDButton(threading.Thread):
                     self.logger.error(f"board {self.board}: led command : cmd=2 invalid led_states {led_states!r} for port_no={port_no}")
                     return
                 validated.append((self._port_no_led(port_no), led_states))
-            # Apply digit by digit, Switch/RFID/E84/Port order: 0-3 solid,
-            # 4-6 blink, matching cmd=1's per-LED semantics.
+            if not validated:
+                return
+            # Collapse entries in order (last entry wins for duplicate port_no)
+            # into one atomic per-board update: solid digits 0-3 cancel any
+            # blink and write their color; flashed digits 4-6 illuminate
+            # immediately in the same batch and register blink with on=False.
+            updates = {}
             for port_no_led, led_states in validated:
                 for led_no in range(1, 5):
-                    led_state = int(led_states[led_no - 1])
-                    led_name = self.led_idx[led_no]
+                    updates[(self.led_idx[led_no], port_no_led)] = int(led_states[led_no - 1])
+            with self._blink_lock:
+                for key, led_state in updates.items():
                     if led_state in self.blink_color:
-                        self.start_blink(led_name, port_no_led, self.blink_color[led_state])
+                        self._blink[key] = {'color': self.blink_color[led_state], 'on': False}
                     else:
-                        self.set_led(led_name, port_no_led, self.led_state[led_state])
+                        self._blink.pop(key, None)
+            with self._applied_lock:
+                for (led_name, port_no_led), led_state in updates.items():
+                    self.applied[(led_name, port_no_led)] = led_state
+                    self._dirty_ports.add(port_no_led)
+            batch = []
+            for (led_name, port_no_led), led_state in updates.items():
+                color = self.blink_color[led_state] if led_state in self.blink_color else self.led_state[led_state]
+                batch.append((self.func[f"{led_name}{port_no_led}"], self.color[color]))
+            try:
+                self.device.write(['M', batch])
+            except Exception as err:
+                self.logger.error(f"board {self.board}: {str(err)}")
             return
 
         self.logger.info(f"board {self.board}: led command ignored : cmd={cmd!r}")
@@ -625,16 +648,20 @@ class LEDButton(threading.Thread):
     def start_blink(self, fname, port_no_led, color='Green'):
         try:
             with self._blink_lock:
-                self._blink[(fname, port_no_led)] = {'color': color, 'on': True}
+                self._blink[(fname, port_no_led)] = {'color': color, 'on': False}
             # Record the requested flash digit so GET /api/led/state/all
             # reports a blinking LED as its flashed state (4-6).
             with self._applied_lock:
                 self.applied[(fname, port_no_led)] = self.blink_state[color]
                 # The LED state code changed to a flashed digit: its LED
                 # update board state message is pending until the board
-                # echoes it. Blinker toggle writes (from_blinker=True)
-                # never reach this, so blinking does not re-publish.
+                # echoes it. Blinker toggle writes never reach this, so
+                # blinking does not re-publish.
                 self._dirty_ports.add(port_no_led)
+            # Illuminate immediately on command; the next _blink_tick() will
+            # turn the LED off (on=False above).
+            data = ['C', self.func[f"{fname}{port_no_led}"], self.color[color]]
+            self.device.write(data)
         except Exception as err:
             self.logger.error(f"board {self.board}: {str(err)}")
 
@@ -647,19 +674,14 @@ class LEDButton(threading.Thread):
 
     def _blink_tick(self):
         try:
+            batch = []
             with self._blink_lock:
-                leds = list(self._blink.items())
-            for key, state in leds:
-                with self._blink_lock:
-                    current = self._blink.get(key)
-                    if current is not state:
-                        continue
-                fname, port_no_led = key
-                self.set_led(fname, port_no_led, state['color'] if state['on'] else 'None', from_blinker=True)
-                with self._blink_lock:
-                    current = self._blink.get(key)
-                    if current is state:
-                        current['on'] = not current['on']
+                for (fname, port_no_led), state in self._blink.items():
+                    color = state['color'] if state['on'] else 'None'
+                    batch.append((self.func[f"{fname}{port_no_led}"], self.color[color]))
+                    state['on'] = not state['on']
+            if batch:
+                self.device.write(['M', batch])
         except Exception as err:
             self.logger.error(f"board {self.board}: blink error {str(err)}")
 

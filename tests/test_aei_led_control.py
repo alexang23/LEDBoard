@@ -152,15 +152,15 @@ def test_type6_valid_matrix_writes_one_frame(board, port_no, led_no, led_state):
 @pytest.mark.parametrize('led_no', [1, 2, 3, 4])
 @pytest.mark.parametrize('led_state', [4, 5, 6])
 def test_type6_flashed_state_starts_blink(board, led_no, led_state):
-    # Flashed states register a blink on the requested LED in the requested
-    # color (4=Green, 5=Blue, 6=Red). No frame is written until the blinker
-    # ticks; the first tick writes the color, the second the off phase.
+    # Flashed states illuminate immediately in the requested color (4=Green,
+    # 5=Blue, 6=Red) and register a blink with on=False; the first tick
+    # writes the off phase, the second tick writes the color again.
     result = board.data_process(led_control_payload(1, led_no, led_state))
 
     assert result is True
     key = (LED_NAME[led_no], 1)
     assert list(board._blink) == [key]
-    assert board._blink[key] == {'color': {4: 'Green', 5: 'Blue', 6: 'Red'}[led_state], 'on': True}
+    assert board._blink[key] == {'color': {4: 'Green', 5: 'Blue', 6: 'Red'}[led_state], 'on': False}
 
     board._blink_tick()
     board._blink_tick()
@@ -168,7 +168,8 @@ def test_type6_flashed_state_starts_blink(board, led_no, led_state):
     func_bit = FUNC_BITS_PORT1[LED_NAME[led_no]]
     assert board.device.writes == [
         ['C', func_bit, BLINK_COLOR[led_state]],
-        ['C', func_bit, NONE_COLOR],
+        ['M', [(func_bit, NONE_COLOR)]],
+        ['M', [(func_bit, BLINK_COLOR[led_state])]],
     ]
 
 
@@ -177,11 +178,14 @@ def test_type6_flashed_state_on_second_port_blinks_independently(board):
 
     assert result is True
     assert list(board._blink) == [('Port', 2)]
-    assert board._blink[('Port', 2)] == {'color': 'Blue', 'on': True}
+    assert board._blink[('Port', 2)] == {'color': 'Blue', 'on': False}
 
     board._blink_tick()
 
-    assert board.device.writes == [['C', FUNC_BITS_PORT2['Port'], BLINK_COLOR[5]]]
+    assert board.device.writes == [
+        ['C', FUNC_BITS_PORT2['Port'], BLINK_COLOR[5]],
+        ['M', [(FUNC_BITS_PORT2['Port'], NONE_COLOR)]],
+    ]
 
 
 def test_type6_solid_state_cancels_active_blink(board):
@@ -202,7 +206,7 @@ def test_type6_flashed_state_replaces_active_blink_color(board):
     result = board.data_process(led_control_payload(1, 3, 6))  # E84 blink Red
 
     assert result is True
-    assert board._blink == {('E84', 1): {'color': 'Red', 'on': True}}
+    assert board._blink == {('E84', 1): {'color': 'Red', 'on': False}}
 
 
 def test_type6_solid_command_on_other_led_keeps_blink(board):
@@ -337,24 +341,52 @@ def test_cmd2_sets_multiple_ports_from_led_states_codes(board):
     ]})
 
     assert result is True
-    # Solid digits write immediately in Switch/RFID/E84/Port order; flashed
-    # digits (4-6) register a blink and write on the blinker tick.
+    # All LEDs across the board (solid digits 0-3 and initial ON color of
+    # flashed digits 4-6) are emitted as one atomic batch write.
     assert board.device.writes == [
-        ['C', FUNC_BITS_PORT1['Switch'], STATE_COLOR[1]],   # port 1 Switch Green
-        ['C', FUNC_BITS_PORT1['RFID'], STATE_COLOR[2]],     # port 1 RFID Blue
-        ['C', FUNC_BITS_PORT1['E84'], STATE_COLOR[0]],      # port 1 E84 None
-        # port 1 Port flashed Green: blink, written on the blinker tick
-        ['C', FUNC_BITS_PORT2['Switch'], STATE_COLOR[0]],   # port 2 Switch None
-        ['C', FUNC_BITS_PORT2['RFID'], STATE_COLOR[3]],     # port 2 RFID Red
-        # port 2 E84 flashed Blue: blink, written on the blinker tick
-        ['C', FUNC_BITS_PORT2['Port'], STATE_COLOR[0]],     # port 2 Port None
+        ['M', [
+            (FUNC_BITS_PORT1['Switch'], STATE_COLOR[1]),   # port 1 Switch Green
+            (FUNC_BITS_PORT1['RFID'], STATE_COLOR[2]),     # port 1 RFID Blue
+            (FUNC_BITS_PORT1['E84'], STATE_COLOR[0]),      # port 1 E84 None
+            (FUNC_BITS_PORT1['Port'], BLINK_COLOR[4]),     # port 1 Port flashed Green (initial ON)
+            (FUNC_BITS_PORT2['Switch'], STATE_COLOR[0]),   # port 2 Switch None
+            (FUNC_BITS_PORT2['RFID'], STATE_COLOR[3]),     # port 2 RFID Red
+            (FUNC_BITS_PORT2['E84'], BLINK_COLOR[5]),      # port 2 E84 flashed Blue (initial ON)
+            (FUNC_BITS_PORT2['Port'], STATE_COLOR[0]),     # port 2 Port None
+        ]],
     ]
     assert board._blink == {
-        ('Port', 1): {'color': 'Green', 'on': True},        # port 1 Port flashed Green
-        ('E84', 2): {'color': 'Blue', 'on': True},          # port 2 E84 flashed Blue
+        ('Port', 1): {'color': 'Green', 'on': False},       # port 1 Port flashed Green
+        ('E84', 2): {'color': 'Blue', 'on': False},         # port 2 E84 flashed Blue
     }
     assert board.get_port_states(1) == '1204'
     assert board.get_port_states(2) == '0350'
+
+    # Next blink tick toggles both blinking LEDs off in one batch write.
+    board._blink_tick()
+    assert board.device.writes[-1] == ['M', [
+        (FUNC_BITS_PORT1['Port'], NONE_COLOR),
+        (FUNC_BITS_PORT2['E84'], NONE_COLOR),
+    ]]
+
+
+def test_cmd2_duplicate_port_last_entry_wins_in_single_batch(board):
+    result = board.data_process({'cmd': 2, 'ports': [
+        {'port_no': 1, 'led_states': '4561'},
+        {'port_no': 1, 'led_states': '1020'},
+    ]})
+
+    assert result is True
+    assert board.device.writes == [
+        ['M', [
+            (FUNC_BITS_PORT1['Switch'], STATE_COLOR[1]),
+            (FUNC_BITS_PORT1['RFID'], STATE_COLOR[0]),
+            (FUNC_BITS_PORT1['E84'], STATE_COLOR[2]),
+            (FUNC_BITS_PORT1['Port'], STATE_COLOR[0]),
+        ]],
+    ]
+    assert board._blink == {}
+    assert board.get_port_states(1) == '1020'
 
 
 def test_cmd2_skips_ports_belonging_to_the_other_board(board):

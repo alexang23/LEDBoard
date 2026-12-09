@@ -232,3 +232,33 @@ def test_run_wakes_immediately_on_notify_and_publishes_on_echo(monkeypatch, tmp_
         assert led_updates[0]['led_states'] == '2222'
     finally:
         dev.stop_and_wait(timeout=2.0)
+
+
+def test_read_loop_merges_batch_command_into_single_serial_write():
+    wake = threading.Event()
+    handler = make_handler(wake_event=wake)
+    initial_frame = bytes(initialize)
+
+    handler.running = True
+    t = threading.Thread(target=handler._read_loop, daemon=True)
+    t.start()
+    try:
+        handler.ser.feed(initial_frame)
+        assert wake.wait(timeout=1.0)
+        assert handler.read(block=False) == initial_frame
+
+        # Single atomic batch item setting all 4 LEDs of Port 1 to Blue.
+        handler.write(['M', [(idx, [48, 48, 49]) for idx in (10, 26, 18, 2)]])
+        assert handler.ser.writes == []
+
+        handler.ser.feed(initial_frame)
+        deadline = time.monotonic() + 1.0
+        while not handler.ser.writes and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert len(handler.ser.writes) == 1
+        written = handler.ser.writes[0]
+        for idx in (10, 26, 18, 2):
+            assert list(written[idx:idx + 3]) == [48, 48, 49]
+    finally:
+        handler.running = False
+        t.join(timeout=1.0)

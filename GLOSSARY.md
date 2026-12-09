@@ -21,7 +21,7 @@ The MQTT topic on which inbound LED command messages arrive in AEI mode: `{MQTT_
 _Avoid_: LEDBoard topic used alone, command topic
 
 **LED command message**:
-An inbound MQTT message on the AEI command topic whose `cmd` selects the command: 0 = LED query, 1 = set one LED (one named LED on one port to one state), 2 = set whole ports (one LED state code per port, applied atomically per board). The message carries no `type` property: the topic, not a payload property, selects it (see ADR 0002). A message with a missing or unknown `cmd` is ignored. Formerly keyed `code_id` (renamed to `cmd`, see ADR 0001) and formerly selected by a payload `type` 6, which the AEI sender no longer includes.
+An inbound MQTT message on the AEI command topic (also enqueued internally by the AEI HTTP API) whose `cmd` selects the command: 0 = LED query, 1 = set one LED (one named LED on one port to one state), 2 = set whole ports (one LED state code per port, applied atomically per board in a single LED frame). The message carries no `type` property: the topic, not a payload property, selects it (see ADR 0002). A message with a missing or unknown `cmd` is ignored. Formerly keyed `code_id` (renamed to `cmd`, see ADR 0001) and formerly selected by a payload `type` 6, which the AEI sender no longer includes.
 _Avoid_: LED control message, type-6 message used alone, LED command without cmd, calling the command selector code_id
 
 **LED query**:
@@ -50,7 +50,7 @@ One of the four named LEDs per port: Switch, RFID, E84, or Port.
 _Avoid_: led, light
 
 **LED state**:
-The visual state of a single LED: None, Green, Blue, Red, Flashed Green, Flashed Blue, or Flashed Red.
+The visual state of a single LED: None, Green, Blue, Red, Flashed Green, Flashed Blue, or Flashed Red. Flashed states illuminate immediately when commanded, then alternate off and on.
 _Avoid_: color used alone
 
 **LED state code**:

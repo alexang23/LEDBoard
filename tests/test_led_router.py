@@ -49,6 +49,9 @@ class FakeSerial:
     def __init__(self):
         self.writes = []
 
+    def write(self, data):
+        self.writes.append(data)
+
 
 class StubRequest:
     """Minimal stand-in for starlette Request: only .app.state is used."""
@@ -115,16 +118,13 @@ def set_ports(request_aei, ports):
 # --- POST /api/led/state ------------------------------------------------------
 
 @pytest.mark.parametrize('port_no', [1, 2, 3, 4])
-def test_post_valid_enqueues_four_led_command_payloads(request_aei, port_no):
+def test_post_valid_enqueues_one_cmd2_payload(request_aei, port_no):
     response = post(request_aei, port_no=port_no)
 
     tsc = request_aei.app.state.tsc
     device = tsc.device if port_no in (1, 2) else tsc.device2
     assert list(device.cmd_queue) == [
-        {'port_no': port_no, 'cmd': 1, 'led_no': 1, 'led_state': 2},
-        {'port_no': port_no, 'cmd': 1, 'led_no': 2, 'led_state': 3},
-        {'port_no': port_no, 'cmd': 1, 'led_no': 3, 'led_state': 5},
-        {'port_no': port_no, 'cmd': 1, 'led_no': 4, 'led_state': 6},
+        {'cmd': 2, 'ports': [{'port_no': port_no, 'led_states': '2356'}]},
     ]
     assert response == {
         'Success': True, 'State': 'OK', 'ErrorCode': 0, 'Message': '',
@@ -136,14 +136,30 @@ def test_post_clears_to_none(request_aei):
     response = post(request_aei, led_states='0000')
 
     assert response['Success'] is True
-    assert [payload['led_state'] for payload in request_aei.app.state.tsc.device.cmd_queue] == [0, 0, 0, 0]
+    assert list(request_aei.app.state.tsc.device.cmd_queue) == [
+        {'cmd': 2, 'ports': [{'port_no': 1, 'led_states': '0000'}]},
+    ]
 
 
 def test_post_flashed_digits_reach_the_device(request_aei):
     post(request_aei, port_no=2, led_states='1246')
 
     device = request_aei.app.state.tsc.device
-    assert [payload['led_state'] for payload in device.cmd_queue] == [1, 2, 4, 6]
+    assert list(device.cmd_queue) == [
+        {'cmd': 2, 'ports': [{'port_no': 2, 'led_states': '1246'}]},
+    ]
+
+
+def test_post_port_produces_single_serial_write(request_aei):
+    post(request_aei, port_no=1, led_states='2356')
+
+    device = request_aei.app.state.tsc.device
+    while device.cmd_queue:
+        device.data_process(device.cmd_queue.popleft())
+
+    assert len(device.device.writes) == 1
+    assert device.device.writes[0][0] == 'M'
+    assert len(device.device.writes[0][1]) == 4
 
 
 def test_post_rejects_non_aei_mode(monkeypatch, request_aei):
@@ -162,6 +178,15 @@ def test_post_rejects_port_no_beyond_load_port_number(monkeypatch, request_aei, 
     response = post(request_aei, port_no=port_no)
 
     assert response == {'Success': False, 'State': 'NG', 'ErrorCode': 403, 'Message': 'port_no is not exist'}
+
+
+def test_post_rejects_board2_port_beyond_load_port_number(monkeypatch, request_aei):
+    monkeypatch.setattr(settings, 'LOAD_PORT_NUMBER', 2)
+
+    response = post(request_aei, port_no=3)
+
+    assert response == {'Success': False, 'State': 'NG', 'ErrorCode': 403, 'Message': 'port_no is not exist'}
+    assert list(request_aei.app.state.tsc.device2.cmd_queue) == []
 
 
 def test_post_rejects_board2_port_when_board2_disabled(monkeypatch, request_aei):
@@ -191,30 +216,58 @@ def test_post_rejects_invalid_led_states(request_aei, led_states):
 
 # --- POST /api/led/set/ports --------------------------------------------------
 
-def test_set_ports_enqueues_four_payloads_per_port(request_aei):
+def test_set_ports_enqueues_one_cmd2_payload_per_board(request_aei):
     response = set_ports(request_aei, [
         {'port_no': 1, 'led_states': '2356'},
+        {'port_no': 2, 'led_states': '0123'},
         {'port_no': 3, 'led_states': '1111'},
     ])
 
     tsc = request_aei.app.state.tsc
     assert list(tsc.device.cmd_queue) == [
-        {'port_no': 1, 'cmd': 1, 'led_no': 1, 'led_state': 2},
-        {'port_no': 1, 'cmd': 1, 'led_no': 2, 'led_state': 3},
-        {'port_no': 1, 'cmd': 1, 'led_no': 3, 'led_state': 5},
-        {'port_no': 1, 'cmd': 1, 'led_no': 4, 'led_state': 6},
+        {'cmd': 2, 'ports': [
+            {'port_no': 1, 'led_states': '2356'},
+            {'port_no': 2, 'led_states': '0123'},
+        ]},
     ]
     assert list(tsc.device2.cmd_queue) == [
-        {'port_no': 3, 'cmd': 1, 'led_no': 1, 'led_state': 1},
-        {'port_no': 3, 'cmd': 1, 'led_no': 2, 'led_state': 1},
-        {'port_no': 3, 'cmd': 1, 'led_no': 3, 'led_state': 1},
-        {'port_no': 3, 'cmd': 1, 'led_no': 4, 'led_state': 1},
+        {'cmd': 2, 'ports': [
+            {'port_no': 3, 'led_states': '1111'},
+        ]},
     ]
     assert response == {
         'Success': True, 'State': 'OK', 'ErrorCode': 0, 'Message': '',
-        'Length': 2,
-        'Ports': [{'port_no': 1, 'led_states': '2356'}, {'port_no': 3, 'led_states': '1111'}],
+        'Length': 3,
+        'Ports': [
+            {'port_no': 1, 'led_states': '2356'},
+            {'port_no': 2, 'led_states': '0123'},
+            {'port_no': 3, 'led_states': '1111'},
+        ],
     }
+
+
+def test_set_ports_produces_one_serial_write_per_board_and_last_wins_on_duplicate(request_aei):
+    set_ports(request_aei, [
+        {'port_no': 1, 'led_states': '4444'},
+        {'port_no': 2, 'led_states': '1111'},
+        {'port_no': 1, 'led_states': '2222'},
+        {'port_no': 3, 'led_states': '3333'},
+    ])
+
+    tsc = request_aei.app.state.tsc
+    for device in (tsc.device, tsc.device2):
+        while device.cmd_queue:
+            device.data_process(device.cmd_queue.popleft())
+
+    assert len(tsc.device.device.writes) == 1
+    assert len(tsc.device.device.writes[0][1]) == 8  # 4 LEDs x 2 ports, deduplicated
+    assert tsc.device._blink == {}  # later solid '2222' cancelled earlier '4444' blinks
+    assert tsc.device.get_port_states(1) == '2222'
+    assert tsc.device.get_port_states(2) == '1111'
+
+    assert len(tsc.device2.device.writes) == 1
+    assert len(tsc.device2.device.writes[0][1]) == 4
+    assert tsc.device2.get_port_states(1) == '3333'
 
 
 def test_set_ports_rejects_non_aei_mode(monkeypatch, request_aei):
