@@ -23,6 +23,11 @@ DEFAULT_PORT = 'COM14' if sys.platform == 'win32' else '/dev/ttyUSB0'
 
 READER_JOIN_TIMEOUT = 2.0  # seconds; bounded so a wedged reader can't hang stop()
 
+# Frame positions of the 8 button bits (mirrors LEDButton.idx): eager frames
+# are built from the board's last reported frame with these bytes forced to '0'
+# so an eager write never re-latches a released button.
+BUTTON_BIT_IDX = (1, 5, 9, 13, 17, 21, 25, 29)
+
 def led_frame(bit_index: int | None = None, start: str = 'A') -> tuple[int, ...]:
     """
     Build a 34-byte LED board frame: start char + 32 ASCII '0'/'1' payload + 'B'.
@@ -155,7 +160,7 @@ def led2text(data_orig: bytes, encoding: str = 'utf-8', logger=None) -> str:
     return final_description
 
 class SerialPortHandler:
-    def __init__(self, port=DEFAULT_PORT, board=1, controller=None, baudrate=9600, timeout=0.5, max_queue_size=500, logger=None, logger_led=None, wake_event=None):
+    def __init__(self, port=DEFAULT_PORT, board=1, controller=None, baudrate=9600, timeout=0.02, max_queue_size=500, logger=None, logger_led=None, wake_event=None):
         self.port = port
         self.board = board
         self.controller = controller
@@ -165,7 +170,7 @@ class SerialPortHandler:
         self.logger_led = logger_led
         self._wake_event = wake_event
 
-        self.ser = serial.Serial(port, baudrate, timeout=timeout)
+        self.ser = serial.Serial(port, baudrate, timeout=timeout, write_timeout=0.5)
         self.ser.reset_input_buffer()
         time.sleep(2)  # Give time for connection
 
@@ -214,6 +219,25 @@ class SerialPortHandler:
             self.logger.error(f"board {self.board}: serial port close error : {exc}")
         self.controller.send_event(True, 0, 1, 'close', self.board)
 
+    @staticmethod
+    def _apply_outgoing_item(buffer, data, track_leds=None):
+        if data[0] == 'C': # color command
+            idx, rgb = data[1], data[2]
+            buffer[idx] = rgb[0]
+            buffer[idx + 1] = rgb[1]
+            buffer[idx + 2] = rgb[2]
+            if track_leds is not None:
+                track_leds[idx] = (rgb[0], rgb[1], rgb[2])
+        elif data[0] == 'M': # multi-LED color batch command
+            for bit_idx, rgb in data[1]:
+                buffer[bit_idx] = rgb[0]
+                buffer[bit_idx + 1] = rgb[1]
+                buffer[bit_idx + 2] = rgb[2]
+                if track_leds is not None:
+                    track_leds[bit_idx] = (rgb[0], rgb[1], rgb[2])
+        elif data[0] == 'B': # button command
+            buffer[data[1]] = 48
+
     def _read_loop(self):
         start = ord('A')
         end = ord('B')
@@ -227,6 +251,10 @@ class SerialPortHandler:
         buffer = bytearray()
         prev_income = bytearray()
         income_count = 0
+        last_rx_mono = None
+        last_rx_frame = None
+        eager_done = False
+        pending_eager_leds = {}
 
         while self.running:
             gyro_watchdog.touch(f"SerialPortHandler-board{self.board}", max_gap=10)
@@ -239,8 +267,6 @@ class SerialPortHandler:
 
                 n = getattr(self.ser, 'in_waiting', 0) or 1
                 chunk = self.ser.read(n)
-                if not chunk:
-                    continue  # timeout or no data
 
                 for byte in chunk:
                     if not in_message:
@@ -262,32 +288,57 @@ class SerialPortHandler:
                             # once the button is physically released), so echoing the merged
                             # frame would hide the release and break press/release tracking.
                             raw_frame = bytes(buffer)
+                            is_reset_frame = (head == start2)
+
+                            # Record the last valid 34-byte 'A' frame (button bits cleared
+                            # to '0') so a command arriving within LEDBOARD_EAGER_WRITE can
+                            # be written immediately into the board's post-TX listen window.
+                            if len(raw_frame) == 34 and not is_reset_frame:
+                                last_rx_mono = time.monotonic()
+                                last_rx_frame = bytearray(raw_frame)
+                                for b_idx in BUTTON_BIT_IDX:
+                                    last_rx_frame[b_idx] = 48
+                                eager_done = False
+                            elif is_reset_frame:
+                                last_rx_mono = None
+                                last_rx_frame = None
+                                eager_done = False
+                                pending_eager_leds.clear()
+
+                            # Echo reconciliation for any eager write sent in the previous
+                            # cycle: if the board did not reflect an eagerly written LED
+                            # (e.g. missed near the edge of the listen window), re-apply it
+                            # here in the guaranteed post-frame slot.
+                            retry_leds = []
+                            if pending_eager_leds:
+                                if len(raw_frame) == 34:
+                                    for bit_idx, rgb in pending_eager_leds.items():
+                                        if (
+                                            raw_frame[bit_idx] != rgb[0]
+                                            or raw_frame[bit_idx + 1] != rgb[1]
+                                            or raw_frame[bit_idx + 2] != rgb[2]
+                                        ):
+                                            retry_leds.append((bit_idx, rgb))
+                                pending_eager_leds.clear()
 
                             # --- START: New logic to prioritize outgoing queue ---
-                            # Check if there's data in the outgoing_queue and attempt to send one item
-                            # before queueing the just-received incoming message.
+                            # Check if there's data in the outgoing_queue (or an unconfirmed
+                            # eager write to retry) and send before queueing the incoming frame.
                             #
                             # Pending commands are merged into the just-received frame and the
                             # merged frame is written to the board right after its own TX ends
                             # (the board drops frames written outside its post-TX listen window).
                             # If outgoing_queue is empty here, buffer is passed through unmutated.
                             wrote_cmd = False
-                            if not self.outgoing_queue.empty():
-                                data = None
+                            if retry_leds or not self.outgoing_queue.empty():
                                 try:
+                                    for bit_idx, rgb in retry_leds:
+                                        buffer[bit_idx] = rgb[0]
+                                        buffer[bit_idx + 1] = rgb[1]
+                                        buffer[bit_idx + 2] = rgb[2]
                                     while not self.outgoing_queue.empty():
                                         data = self.outgoing_queue.get_nowait() # Get item
-                                        if data[0] == 'C': # color command
-                                            buffer[data[1]] = data[2][0]
-                                            buffer[data[1]+1] = data[2][1]
-                                            buffer[data[1]+2] = data[2][2]
-                                        elif data[0] == 'M': # multi-LED color batch command
-                                            for bit_idx, rgb in data[1]:
-                                                buffer[bit_idx] = rgb[0]
-                                                buffer[bit_idx + 1] = rgb[1]
-                                                buffer[bit_idx + 2] = rgb[2]
-                                        elif data[0] == 'B': # button command
-                                            buffer[data[1]] = 48
+                                        self._apply_outgoing_item(buffer, data)
                                         self.outgoing_queue.task_done() # Item processed
 
                                     if self.ser.is_open:
@@ -296,6 +347,11 @@ class SerialPortHandler:
                                         # delays the frame past the board's post-TX listen window.
                                         self.ser.write(frame)
                                         wrote_cmd = True
+                                        eager_done = True
+                                        if len(frame) == 34 and last_rx_frame is not None:
+                                            last_rx_frame = bytearray(frame)
+                                            for b_idx in BUTTON_BIT_IDX:
+                                                last_rx_frame[b_idx] = 48
                                         desc = self.led2text(frame)
                                         if settings.LEDBOARD_DEBUG_ENABLE:
                                             print(f"board {self.board}: >>>>>> write {frame}  # {desc}")
@@ -357,6 +413,51 @@ class SerialPortHandler:
                         else:
                             in_message = False
                             head = None
+
+                # --- START: Eager write within post-TX listen window ---
+                # If a command arrived shortly after the last board frame
+                # (<= LEDBOARD_EAGER_WRITE), write immediately (once per cycle)
+                # so the board echoes it on the very next frame.
+                eager_window = settings.LEDBOARD_EAGER_WRITE
+                if (
+                    eager_window > 0
+                    and not in_message
+                    and not eager_done
+                    and last_rx_frame is not None
+                    and last_rx_mono is not None
+                    and not self.outgoing_queue.empty()
+                ):
+                    elapsed = time.monotonic() - last_rx_mono
+                    if elapsed <= eager_window:
+                        eager_buf = bytearray(last_rx_frame)
+                        eager_leds = {}
+                        try:
+                            while not self.outgoing_queue.empty():
+                                data = self.outgoing_queue.get_nowait()
+                                self._apply_outgoing_item(eager_buf, data, track_leds=eager_leds)
+                                self.outgoing_queue.task_done()
+
+                            if self.ser.is_open:
+                                frame = bytes(eager_buf)
+                                self.ser.write(frame)
+                                eager_done = True
+                                last_rx_frame = eager_buf
+                                pending_eager_leds.update(eager_leds)
+                                desc = self.led2text(frame)
+                                if settings.LEDBOARD_DEBUG_ENABLE:
+                                    print(f"board {self.board}: >>>>>> eager write {frame} ({elapsed * 1000:.0f} ms)  # {desc}")
+                                self.logger_led.info(f"board {self.board}: >>>>>> eager write {frame} ({elapsed * 1000:.0f} ms)  # {desc}")
+                            else:
+                                self.logger.error(f"board {self.board}: Warning: Serial port not open in _read_loop (eager). Requeuing data: {eager_buf}")
+                        except queue.Empty:
+                            pass
+                        except serial.SerialException as se_write:
+                            pending_eager_leds.update(eager_leds)
+                            self.logger.error(f"board {self.board}: Serial port eager write error in _read_loop: {str(se_write)}")
+                        except Exception as e_eager_write:
+                            pending_eager_leds.update(eager_leds)
+                            self.logger.error(f"board {self.board}: Error during eager write in _read_loop: {str(e_eager_write)}")
+                # --- END: Eager write within post-TX listen window ---
 
             except Exception as err:
                 self.logger.error(f"board {self.board}: Serial port read error: {str(err)}")

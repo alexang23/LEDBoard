@@ -8,7 +8,7 @@ import time
 from unittest.mock import MagicMock
 
 from config import settings
-from device_io import LEDButton, SerialPortHandler, initialize
+from device_io import BUTTON_BIT_IDX, LEDButton, SerialPortHandler, initialize, reset
 
 
 class FakePySerial:
@@ -78,7 +78,8 @@ def make_handler(wake_event=None, is_open=True):
     return handler
 
 
-def test_read_loop_merges_commands_on_frame_end_and_sets_wake_event():
+def test_read_loop_merges_commands_on_frame_end_and_sets_wake_event(monkeypatch):
+    monkeypatch.setattr(settings, 'LEDBOARD_EAGER_WRITE', 0.0)
     wake = threading.Event()
     handler = make_handler(wake_event=wake)
     initial_frame = bytes(initialize)
@@ -116,7 +117,8 @@ def test_read_loop_merges_commands_on_frame_end_and_sets_wake_event():
         t.join(timeout=1.0)
 
 
-def test_read_loop_suppresses_10th_frame_heartbeat_when_writing_command():
+def test_read_loop_suppresses_10th_frame_heartbeat_when_writing_command(monkeypatch):
+    monkeypatch.setattr(settings, 'LEDBOARD_EAGER_WRITE', 0.0)
     wake = threading.Event()
     handler = make_handler(wake_event=wake)
     initial_frame = bytes(initialize)
@@ -155,7 +157,8 @@ def test_read_loop_suppresses_10th_frame_heartbeat_when_writing_command():
         t.join(timeout=1.0)
 
 
-def test_read_loop_still_queues_changed_frame_when_writing_command():
+def test_read_loop_still_queues_changed_frame_when_writing_command(monkeypatch):
+    monkeypatch.setattr(settings, 'LEDBOARD_EAGER_WRITE', 0.0)
     wake = threading.Event()
     handler = make_handler(wake_event=wake)
     initial_frame = bytes(initialize)
@@ -247,7 +250,8 @@ def test_run_wakes_immediately_on_notify_and_publishes_on_echo(monkeypatch, tmp_
         dev.stop_and_wait(timeout=2.0)
 
 
-def test_read_loop_merges_batch_command_into_single_serial_write():
+def test_read_loop_merges_batch_command_into_single_serial_write(monkeypatch):
+    monkeypatch.setattr(settings, 'LEDBOARD_EAGER_WRITE', 0.0)
     wake = threading.Event()
     handler = make_handler(wake_event=wake)
     initial_frame = bytes(initialize)
@@ -332,6 +336,252 @@ def test_read_loop_wakes_before_printing_changed_frame(monkeypatch):
     try:
         assert printed.wait(timeout=1.0)
         assert wake_state_at_print[0] == (True, 1)
+    finally:
+        handler.running = False
+        t.join(timeout=1.0)
+
+
+def test_read_loop_eager_writes_within_window_with_cleared_buttons(monkeypatch):
+    monkeypatch.setattr(settings, 'LEDBOARD_EAGER_WRITE', 0.2)
+    wake = threading.Event()
+    handler = make_handler(wake_event=wake)
+
+    # Frame with button 1 pressed (bit 1 == '1') arrives first.
+    btn_frame = bytearray(initialize)
+    btn_frame[1] = 49
+    btn_frame = bytes(btn_frame)
+
+    handler.running = True
+    t = threading.Thread(target=handler._read_loop, daemon=True)
+    t.start()
+    try:
+        handler.ser.feed(btn_frame)
+        assert wake.wait(timeout=1.0)
+        assert handler.read(block=False) == btn_frame
+
+        # Enqueue an LED command within the eager window without feeding a 2nd frame.
+        handler.write(['M', [(idx, [48, 48, 49]) for idx in (10, 26, 18, 2)]])
+
+        deadline = time.monotonic() + 0.5
+        while not handler.ser.writes and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert len(handler.ser.writes) == 1
+        written = handler.ser.writes[0]
+        for idx in (10, 26, 18, 2):
+            assert list(written[idx:idx + 3]) == [48, 48, 49]
+        # Eager frame must force all button bits to '0' so it never re-latches.
+        for b_idx in BUTTON_BIT_IDX:
+            assert written[b_idx] == 48
+    finally:
+        handler.running = False
+        t.join(timeout=1.0)
+
+
+def test_read_loop_eager_writes_at_most_once_per_cycle(monkeypatch):
+    monkeypatch.setattr(settings, 'LEDBOARD_EAGER_WRITE', 0.3)
+    wake = threading.Event()
+    handler = make_handler(wake_event=wake)
+    initial_frame = bytes(initialize)
+
+    handler.running = True
+    t = threading.Thread(target=handler._read_loop, daemon=True)
+    t.start()
+    try:
+        handler.ser.feed(initial_frame)
+        assert wake.wait(timeout=1.0)
+        assert handler.read(block=False) == initial_frame
+
+        # First command triggers the single eager write for this cycle.
+        handler.write(['C', 10, [49, 48, 48]])
+        deadline = time.monotonic() + 0.5
+        while len(handler.ser.writes) < 1 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert len(handler.ser.writes) == 1
+
+        # Second command in the same cycle must wait for the next board frame.
+        handler.write(['C', 18, [48, 49, 48]])
+        time.sleep(0.06)
+        assert len(handler.ser.writes) == 1
+
+        # Next board frame echoes first command and triggers post-frame write of second.
+        echo1 = handler.ser.writes[0]
+        handler.ser.feed(echo1)
+        deadline = time.monotonic() + 0.5
+        while len(handler.ser.writes) < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert len(handler.ser.writes) == 2
+        assert list(handler.ser.writes[1][10:13]) == [49, 48, 48]
+        assert list(handler.ser.writes[1][18:21]) == [48, 49, 48]
+    finally:
+        handler.running = False
+        t.join(timeout=1.0)
+
+
+def test_read_loop_skips_eager_write_outside_window(monkeypatch):
+    monkeypatch.setattr(settings, 'LEDBOARD_EAGER_WRITE', 0.03)
+    wake = threading.Event()
+    handler = make_handler(wake_event=wake)
+    initial_frame = bytes(initialize)
+
+    handler.running = True
+    t = threading.Thread(target=handler._read_loop, daemon=True)
+    t.start()
+    try:
+        handler.ser.feed(initial_frame)
+        assert wake.wait(timeout=1.0)
+        assert handler.read(block=False) == initial_frame
+
+        # Wait past the 30 ms eager window.
+        time.sleep(0.06)
+        handler.write(['C', 10, [49, 48, 48]])
+        time.sleep(0.05)
+        assert handler.ser.writes == []
+
+        # Arriving frame triggers the post-frame write.
+        handler.ser.feed(initial_frame)
+        deadline = time.monotonic() + 0.5
+        while not handler.ser.writes and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert len(handler.ser.writes) == 1
+        assert list(handler.ser.writes[0][10:13]) == [49, 48, 48]
+    finally:
+        handler.running = False
+        t.join(timeout=1.0)
+
+
+def test_read_loop_reconciles_missed_eager_write_on_next_frame(monkeypatch):
+    monkeypatch.setattr(settings, 'LEDBOARD_EAGER_WRITE', 0.2)
+    wake = threading.Event()
+    handler = make_handler(wake_event=wake)
+    initial_frame = bytes(initialize)
+
+    handler.running = True
+    t = threading.Thread(target=handler._read_loop, daemon=True)
+    t.start()
+    try:
+        handler.ser.feed(initial_frame)
+        assert wake.wait(timeout=1.0)
+        assert handler.read(block=False) == initial_frame
+
+        # Eager write sets LED at idx 10 to Red.
+        handler.write(['C', 10, [49, 48, 48]])
+        deadline = time.monotonic() + 0.5
+        while len(handler.ser.writes) < 1 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert len(handler.ser.writes) == 1
+
+        # Simulate the board missing the eager write: next frame still shows old state.
+        handler.ser.feed(initial_frame)
+        deadline = time.monotonic() + 0.5
+        while len(handler.ser.writes) < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert len(handler.ser.writes) == 2
+        assert list(handler.ser.writes[1][10:13]) == [49, 48, 48]
+
+        # Once the board echoes the retried state, no further retry is written.
+        handler.ser.feed(handler.ser.writes[1])
+        time.sleep(0.06)
+        assert len(handler.ser.writes) == 2
+    finally:
+        handler.running = False
+        t.join(timeout=1.0)
+
+
+def test_read_loop_does_not_retry_confirmed_eager_write(monkeypatch):
+    monkeypatch.setattr(settings, 'LEDBOARD_EAGER_WRITE', 0.2)
+    wake = threading.Event()
+    handler = make_handler(wake_event=wake)
+    initial_frame = bytes(initialize)
+
+    handler.running = True
+    t = threading.Thread(target=handler._read_loop, daemon=True)
+    t.start()
+    try:
+        handler.ser.feed(initial_frame)
+        assert wake.wait(timeout=1.0)
+        assert handler.read(block=False) == initial_frame
+        wake.clear()
+
+        handler.write(['C', 10, [49, 48, 48]])
+        deadline = time.monotonic() + 0.5
+        while len(handler.ser.writes) < 1 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert len(handler.ser.writes) == 1
+
+        # Board confirms the eager write on the very next frame.
+        echo = handler.ser.writes[0]
+        handler.ser.feed(echo)
+        assert wake.wait(timeout=1.0)
+        assert handler.read(block=False) == echo
+        time.sleep(0.06)
+        assert len(handler.ser.writes) == 1
+    finally:
+        handler.running = False
+        t.join(timeout=1.0)
+
+
+def test_read_loop_newer_command_overrides_stale_eager_retry(monkeypatch):
+    monkeypatch.setattr(settings, 'LEDBOARD_EAGER_WRITE', 0.3)
+    wake = threading.Event()
+    handler = make_handler(wake_event=wake)
+    initial_frame = bytes(initialize)
+
+    handler.running = True
+    t = threading.Thread(target=handler._read_loop, daemon=True)
+    t.start()
+    try:
+        handler.ser.feed(initial_frame)
+        assert wake.wait(timeout=1.0)
+        assert handler.read(block=False) == initial_frame
+
+        # Eager write sets idx 10 to Red.
+        handler.write(['C', 10, [49, 48, 48]])
+        deadline = time.monotonic() + 0.5
+        while len(handler.ser.writes) < 1 and time.monotonic() < deadline:
+            time.sleep(0.005)
+
+        # Newer command in same cycle changes idx 10 to Green; board misses eager write.
+        handler.write(['C', 10, [48, 49, 48]])
+        handler.ser.feed(initial_frame)
+        deadline = time.monotonic() + 0.5
+        while len(handler.ser.writes) < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert list(handler.ser.writes[1][10:13]) == [48, 49, 48]
+    finally:
+        handler.running = False
+        t.join(timeout=1.0)
+
+
+def test_read_loop_reset_frame_clears_pending_eager_reconciliation(monkeypatch):
+    monkeypatch.setattr(settings, 'LEDBOARD_EAGER_WRITE', 0.2)
+    wake = threading.Event()
+    handler = make_handler(wake_event=wake)
+    initial_frame = bytes(initialize)
+    # Board reset frame starts with 'C' and ends with 'D'.
+    reset_rx = bytearray(reset)
+    reset_rx[-1] = ord('D')
+    reset_rx = bytes(reset_rx)
+
+    handler.running = True
+    t = threading.Thread(target=handler._read_loop, daemon=True)
+    t.start()
+    try:
+        handler.ser.feed(initial_frame)
+        assert wake.wait(timeout=1.0)
+        assert handler.read(block=False) == initial_frame
+        wake.clear()
+
+        handler.write(['C', 10, [49, 48, 48]])
+        deadline = time.monotonic() + 0.5
+        while len(handler.ser.writes) < 1 and time.monotonic() < deadline:
+            time.sleep(0.005)
+
+        # Board reboots and sends 'C...D' reset frame -> must NOT re-apply old LED.
+        handler.ser.feed(reset_rx)
+        assert wake.wait(timeout=1.0)
+        assert handler.read(block=False) == bytes(reset)
+        time.sleep(0.06)
+        assert len(handler.ser.writes) == 1
     finally:
         handler.running = False
         t.join(timeout=1.0)
