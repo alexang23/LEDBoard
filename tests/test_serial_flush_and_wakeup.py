@@ -17,17 +17,30 @@ class FakePySerial:
     def __init__(self):
         self.is_open = True
         self.writes = []
+        self.read_sizes = []
         self._read_bytes = queue.Queue()
+
+    @property
+    def in_waiting(self):
+        return self._read_bytes.qsize()
 
     def feed(self, frame: bytes):
         for b in frame:
             self._read_bytes.put(bytes([b]))
 
     def read(self, size=1):
+        self.read_sizes.append(size)
         try:
-            return self._read_bytes.get(timeout=0.02)
+            first = self._read_bytes.get(timeout=0.02)
         except queue.Empty:
             return b''
+        buf = bytearray(first)
+        while len(buf) < size:
+            try:
+                buf.extend(self._read_bytes.get_nowait())
+            except queue.Empty:
+                break
+        return bytes(buf)
 
     def write(self, data: bytes):
         self.writes.append(data)
@@ -259,6 +272,66 @@ def test_read_loop_merges_batch_command_into_single_serial_write():
         written = handler.ser.writes[0]
         for idx in (10, 26, 18, 2):
             assert list(written[idx:idx + 3]) == [48, 48, 49]
+    finally:
+        handler.running = False
+        t.join(timeout=1.0)
+
+
+def test_read_loop_writes_serial_before_logging_and_drains_chunks():
+    wake = threading.Event()
+    handler = make_handler(wake_event=wake)
+    initial_frame = bytes(initialize)
+
+    events = []
+    orig_write = handler.ser.write
+
+    def spy_write(data):
+        events.append('write')
+        return orig_write(data)
+
+    handler.ser.write = spy_write
+    handler.logger_led.info.side_effect = lambda *a, **kw: events.append('log')
+
+    # Pre-load a full frame and a pending command before starting the reader
+    # so in_waiting == 34 and _read_loop drains it in a single read() call.
+    handler.write(['C', 10, [48, 48, 49]])
+    handler.ser.feed(initial_frame)
+
+    handler.running = True
+    t = threading.Thread(target=handler._read_loop, daemon=True)
+    t.start()
+    try:
+        deadline = time.monotonic() + 1.0
+        while len(events) < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert events[:2] == ['write', 'log']
+        assert 34 in handler.ser.read_sizes
+    finally:
+        handler.running = False
+        t.join(timeout=1.0)
+
+
+def test_read_loop_wakes_before_printing_changed_frame(monkeypatch):
+    wake = threading.Event()
+    handler = make_handler(wake_event=wake)
+    initial_frame = bytes(initialize)
+
+    wake_state_at_print = []
+    printed = threading.Event()
+
+    def spy_print(*args, **kwargs):
+        wake_state_at_print.append((wake.is_set(), handler.incoming_queue.qsize()))
+        printed.set()
+
+    monkeypatch.setattr('builtins.print', spy_print)
+
+    handler.ser.feed(initial_frame)
+    handler.running = True
+    t = threading.Thread(target=handler._read_loop, daemon=True)
+    t.start()
+    try:
+        assert printed.wait(timeout=1.0)
+        assert wake_state_at_print[0] == (True, 1)
     finally:
         handler.running = False
         t.join(timeout=1.0)
