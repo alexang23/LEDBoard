@@ -445,18 +445,18 @@ class SerialPortHandler:
                                 pending_eager_leds.update(eager_leds)
                                 desc = self.led2text(frame)
                                 if settings.LEDBOARD_DEBUG_ENABLE:
-                                    print(f"board {self.board}: >>>>>> eager write {frame} ({elapsed * 1000:.0f} ms)  # {desc}")
-                                self.logger_led.info(f"board {self.board}: >>>>>> eager write {frame} ({elapsed * 1000:.0f} ms)  # {desc}")
+                                    print(f"board {self.board}: >>>>>> write {frame}  # {desc}")
+                                self.logger_led.info(f"board {self.board}: >>>>>> write {frame}  # {desc}")
                             else:
                                 self.logger.error(f"board {self.board}: Warning: Serial port not open in _read_loop (eager). Requeuing data: {eager_buf}")
                         except queue.Empty:
                             pass
                         except serial.SerialException as se_write:
                             pending_eager_leds.update(eager_leds)
-                            self.logger.error(f"board {self.board}: Serial port eager write error in _read_loop: {str(se_write)}")
+                            self.logger.error(f"board {self.board}: Serial port write error in _read_loop: {str(se_write)}")
                         except Exception as e_eager_write:
                             pending_eager_leds.update(eager_leds)
-                            self.logger.error(f"board {self.board}: Error during eager write in _read_loop: {str(e_eager_write)}")
+                            self.logger.error(f"board {self.board}: Error during write in _read_loop: {str(e_eager_write)}")
                 # --- END: Eager write within post-TX listen window ---
 
             except Exception as err:
