@@ -355,7 +355,8 @@ class SerialPortHandler:
                                         desc = self.led2text(frame)
                                         if settings.LEDBOARD_DEBUG_ENABLE:
                                             print(f"board {self.board}: >>>>>> write {frame}  # {desc}")
-                                        self.logger_led.info(f"board {self.board}: >>>>>> write {frame}  # {desc}")
+                                        if settings.LEDBOARD_SERIAL_WRITE_LOG_ENABLE:
+                                            self.logger_led.info(f"board {self.board}: >>>>>> write {frame}  # {desc}")
                                     else:
                                         # Port not open, requeue the item
                                         self.logger.error(f"board {self.board}: Warning: Serial port not open in _read_loop. Requeuing data: {buffer}")
@@ -446,7 +447,8 @@ class SerialPortHandler:
                                 desc = self.led2text(frame)
                                 if settings.LEDBOARD_DEBUG_ENABLE:
                                     print(f"board {self.board}: >>>>>> write {frame}  # {desc}")
-                                self.logger_led.info(f"board {self.board}: >>>>>> write {frame}  # {desc}")
+                                if settings.LEDBOARD_SERIAL_WRITE_LOG_ENABLE:
+                                    self.logger_led.info(f"board {self.board}: >>>>>> write {frame}  # {desc}")
                             else:
                                 self.logger.error(f"board {self.board}: Warning: Serial port not open in _read_loop (eager). Requeuing data: {eager_buf}")
                         except queue.Empty:

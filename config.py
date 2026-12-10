@@ -54,6 +54,7 @@ class Settings(BaseSettings):
 	LEDBOARD_RECONNECT_DELAY:int = 3 # sleep after a failed port open (run-loop except handler)
 	LEDBOARD_RECONNECT_BACKOFF:int = 3 # no-data stale threshold (seconds) that sets the reconnect flag
 	LEDBOARD_EAGER_WRITE:float = 0.1 # seconds after last RX frame during which an eager write is allowed (0 to disable)
+	LEDBOARD_SERIAL_WRITE_LOG_ENABLE:bool = False # enable serial write logs (logger_led) in device_io
 
 	LEDBOARD2_ENABLE:bool = False
 	LEDBOARD2_COM:int = 10

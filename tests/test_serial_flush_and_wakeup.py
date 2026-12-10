@@ -281,7 +281,8 @@ def test_read_loop_merges_batch_command_into_single_serial_write(monkeypatch):
         t.join(timeout=1.0)
 
 
-def test_read_loop_writes_serial_before_logging_and_drains_chunks():
+def test_read_loop_writes_serial_before_logging_and_drains_chunks(monkeypatch):
+    monkeypatch.setattr(settings, 'LEDBOARD_SERIAL_WRITE_LOG_ENABLE', True)
     wake = threading.Event()
     handler = make_handler(wake_event=wake)
     initial_frame = bytes(initialize)
