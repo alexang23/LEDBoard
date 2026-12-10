@@ -68,9 +68,9 @@ class Settings(BaseSettings):
 	MEMORY_CHECK:bool = False
 
 	# gyro_watchdog liveness heartbeats, gated per module (False to disable)
-	WATCHDOG_CONTROLLER_ENABLE:bool = True # Controller heartbeat (controller.py)
-	WATCHDOG_DEVICE_ENABLE:bool = True # LEDButton/SerialPortHandler heartbeats (device.py, device2.py, device_io.py)
-	WATCHDOG_MQTT_ENABLE:bool = True # MQTTSvc heartbeat (mqtt_svc2.py)
+	WATCHDOG_CONTROLLER_ENABLE:bool = False # Controller heartbeat (controller.py)
+	WATCHDOG_DEVICE_ENABLE:bool = False # LEDButton/SerialPortHandler heartbeats (device.py, device2.py, device_io.py)
+	WATCHDOG_MQTT_ENABLE:bool = False # MQTTSvc heartbeat (mqtt_svc2.py)
 
 	log_secs_preserve:int = 90
 	log_api_preserve:int = 90
