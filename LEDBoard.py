@@ -16,6 +16,7 @@ import os
 
 from controller import Controller
 from routers.led import router as led_router
+from routers.info import router as info_router
 
 tsc = Controller(Logger('ipc', 'ipc.log'))
 
@@ -40,6 +41,7 @@ async def _lifespan(app: FastAPI):
 app = FastAPI(lifespan=_lifespan)
 
 app.include_router(led_router)
+app.include_router(info_router)
 
 origins = [
     settings.CLIENT_ORIGIN,
