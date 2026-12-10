@@ -1133,8 +1133,9 @@ class LEDButton(threading.Thread):
                     self.logger_led.info(f"board {self.board}: read {buf}  # {self.led2text(buf)}")
 
                 if res != self.status:
-                    self.logger_led.info(f"board {self.board}: #### prev {bytes(self.status)}  # {self.led2text(bytes(self.status))}")
-                    self.logger_led.info(f"board {self.board}: #### new  {buf}  # {self.led2text(buf)}")
+                    if settings.LEDBOARD_SERIAL_WRITE_LOG_ENABLE:
+                        self.logger_led.info(f"board {self.board}: #### prev {bytes(self.status)}  # {self.led2text(bytes(self.status))}")
+                        self.logger_led.info(f"board {self.board}: #### new  {buf}  # {self.led2text(buf)}")
                     self.logger.info(f"board {self.board}: #### prev {bytes(self.status)}  # {self.led2text(bytes(self.status))}")
                     self.logger.info(f"board {self.board}: #### new  {buf}  # {self.led2text(buf)}")
 
