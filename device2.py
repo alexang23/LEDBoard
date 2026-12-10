@@ -218,7 +218,8 @@ class SerialPortHandler:
         income_count = 0
 
         while self.running:
-            gyro_watchdog.touch(f"SerialPortHandler-board{self.board}", max_gap=10)
+            if settings.WATCHDOG_DEVICE_ENABLE:
+                gyro_watchdog.touch(f"SerialPortHandler-board{self.board}", max_gap=10)
             try:
                 dtime = time.time() - self.last_update
                 if dtime > 10:
@@ -655,7 +656,8 @@ class LEDButton(threading.Thread):
         while not self.stop:
             # max_gap covers the None-device recovery path (sleep 5 + sleep 10)
             # and the reconnect branch (stop + sleep 5 + construct + sleep 2 + sleep 3).
-            gyro_watchdog.touch(f"LEDButton-board{self.board}", max_gap=30)
+            if settings.WATCHDOG_DEVICE_ENABLE:
+                gyro_watchdog.touch(f"LEDButton-board{self.board}", max_gap=30)
             try:
                 if not self.device:
                     if self.stop:

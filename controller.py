@@ -22,6 +22,13 @@ from global_log import LoggerFile
 # backoff); the steady-state poll runs every 0.2s and gets a tighter gap.
 CONTROLLER_WATCHDOG_MAX_GAP = 60
 CONTROLLER_WATCHDOG_STEADY_MAX_GAP = 30
+# The watchdog monitor thread is shared by all modules: start it as long as
+# at least one module's heartbeat is enabled.
+WATCHDOG_ANY_ENABLE = (
+    settings.WATCHDOG_CONTROLLER_ENABLE
+    or settings.WATCHDOG_DEVICE_ENABLE
+    or settings.WATCHDOG_MQTT_ENABLE
+)
 
 
 class Controller(Thread):
@@ -52,12 +59,15 @@ class Controller(Thread):
         # Own the watchdog lifecycle: the monitor must not depend on any
         # managed service (MQTTSvc) having started, and its CRITICAL output
         # goes to a dedicated log. start_watchdog is idempotent.
-        gyro_watchdog.start_watchdog(self.logger_watchdog)
+        if WATCHDOG_ANY_ENABLE:
+            gyro_watchdog.start_watchdog(self.logger_watchdog)
         # Heartbeat as early as possible so a stall during the startup phase
         # is still caught.
-        gyro_watchdog.touch("Controller", max_gap=CONTROLLER_WATCHDOG_MAX_GAP)
-        while not self.stop:
+        if settings.WATCHDOG_CONTROLLER_ENABLE:
             gyro_watchdog.touch("Controller", max_gap=CONTROLLER_WATCHDOG_MAX_GAP)
+        while not self.stop:
+            if settings.WATCHDOG_CONTROLLER_ENABLE:
+                gyro_watchdog.touch("Controller", max_gap=CONTROLLER_WATCHDOG_MAX_GAP)
             try:
                 # Construct devices before starting MQTTSvc: incoming messages
                 # are routed via controller.device/device2 (_route_to_device),
@@ -81,7 +91,8 @@ class Controller(Thread):
                 
                 while not self.stop:
                     try:
-                        gyro_watchdog.touch("Controller", max_gap=CONTROLLER_WATCHDOG_STEADY_MAX_GAP)
+                        if settings.WATCHDOG_CONTROLLER_ENABLE:
+                            gyro_watchdog.touch("Controller", max_gap=CONTROLLER_WATCHDOG_STEADY_MAX_GAP)
                         sleep(0.2)
                     except KeyboardInterrupt:
                         self.tsc_logger.warning('IPC killed by user')
@@ -94,7 +105,8 @@ class Controller(Thread):
                 self.tsc_logger.warning('IPC Stopping')
                 # shutdown is a slow phase: re-widen the gap before the
                 # bounded stop_and_wait calls
-                gyro_watchdog.touch("Controller", max_gap=CONTROLLER_WATCHDOG_MAX_GAP)
+                if settings.WATCHDOG_CONTROLLER_ENABLE:
+                    gyro_watchdog.touch("Controller", max_gap=CONTROLLER_WATCHDOG_MAX_GAP)
                 if self.device:
                     self.device.stop_and_wait(timeout=15)
                 if self.device2:
@@ -120,7 +132,8 @@ class Controller(Thread):
                     self.mqtt_svc.stop = True
                     self.mqtt_svc = None
                 # heartbeat before the backoff sleep so the retry path is covered
-                gyro_watchdog.touch("Controller", max_gap=CONTROLLER_WATCHDOG_MAX_GAP)
+                if settings.WATCHDOG_CONTROLLER_ENABLE:
+                    gyro_watchdog.touch("Controller", max_gap=CONTROLLER_WATCHDOG_MAX_GAP)
                 sleep(5)
 
         gyro_watchdog.unregister("Controller")

@@ -637,7 +637,8 @@ class MQTTSvc(Thread):
             # wedged synchronous call in either of those stalls this too - a
             # reliable proxy for "is the MQTT event loop still alive at all".
             # (While disconnected, _run_async keeps the same name alive.)
-            gyro_watchdog.touch("MQTTSvc", max_gap=MQTT_WATCHDOG_MAX_GAP)
+            if settings.WATCHDOG_MQTT_ENABLE:
+                gyro_watchdog.touch("MQTTSvc", max_gap=MQTT_WATCHDOG_MAX_GAP)
             await asyncio.sleep(0.2)
 
     async def _outbound_loop(self):
@@ -749,7 +750,8 @@ class MQTTSvc(Thread):
                 # other task runs, so keep the watchdog alive from the reconnect
                 # loop itself; otherwise a legitimate broker outage would look
                 # like a stalled MQTTSvc thread after MQTT_WATCHDOG_MAX_GAP.
-                gyro_watchdog.touch("MQTTSvc", max_gap=MQTT_WATCHDOG_MAX_GAP)
+                if settings.WATCHDOG_MQTT_ENABLE:
+                    gyro_watchdog.touch("MQTTSvc", max_gap=MQTT_WATCHDOG_MAX_GAP)
                 delay = self._reconnect_delay
                 attempt += 1
                 try:

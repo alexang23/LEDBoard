@@ -257,7 +257,8 @@ class SerialPortHandler:
         pending_eager_leds = {}
 
         while self.running:
-            gyro_watchdog.touch(f"SerialPortHandler-board{self.board}", max_gap=10)
+            if settings.WATCHDOG_DEVICE_ENABLE:
+                gyro_watchdog.touch(f"SerialPortHandler-board{self.board}", max_gap=10)
             try:
                 dtime = time.time() - self.last_update
                 if dtime > settings.LEDBOARD_RECONNECT_BACKOFF:
@@ -1072,7 +1073,8 @@ class LEDButton(threading.Thread):
             # max_gap covers the None-device recovery path (sleep 5 + construct
             # sleep 2), the reconnect branch (stop + construct + sleep 2) and
             # the failure backoff (sleep 1) when the port is missing.
-            gyro_watchdog.touch(f"LEDButton-board{self.board}", max_gap=30)
+            if settings.WATCHDOG_DEVICE_ENABLE:
+                gyro_watchdog.touch(f"LEDButton-board{self.board}", max_gap=30)
             try:
                 if not self.device:
                     if self.stop:
