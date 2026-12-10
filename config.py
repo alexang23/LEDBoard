@@ -37,7 +37,7 @@ class Settings(BaseSettings):
 	LOG_LEVEL:int = 20
 	# SW_VERSION:str = 'v1.4.0804.0'
 	# SW_VERSION:str = 'v1.5.0930.0'
-	SW_VERSION:str = 'v1.12.261203.0'
+	SW_VERSION:str = '1.13.261210.0'
 
 	LEDBOARD_DEBUG_ENABLE:bool = False
 	LEDBOARD_ENABLE:bool = True
